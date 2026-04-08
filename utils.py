@@ -1,3 +1,20 @@
+"""
+utils.py
+--------
+Funciones auxiliares para el modelo de sistema binario con lóbulos de Roche.
+
+Incluye:
+- Constantes físicas y astronómicas.
+- Resolución de la ecuación de Kepler.
+- Potencial de Roche y sus derivadas parciales.
+- Gravedad superficial y normal exterior.
+- Función de Planck y oscurecimiento al limbo.
+- Profundidad óptica por scattering Thomson (viento estelar).
+- Transformaciones de coordenadas.
+
+Referencia: Antokhina (1988, 2013)
+"""
+
 import numpy as np
 from scipy.optimize import newton
 from scipy.integrate import quad
@@ -21,13 +38,33 @@ Msun = 1.988409870698051E+30 # kg
 # KEPLER
 
 def f_E(E, e, M):
+    """Ecuación de Kepler: E - e·sin(E) - M = 0."""
     return E - e*sin(E) - M
 
 def fp_E(E, e, M):
+    """Derivada de la ecuación de Kepler respecto a E: 1 - e·cos(E)."""
     return 1 - e*cos(E)
 
 def kepler(phase, e, omega):
+    """
+    Resuelve la ecuación de Kepler y retorna el ángulo orbital y la separación.
 
+    Parameters
+    ----------
+    phase : float or ndarray
+        Fase orbital (0–1).
+    e : float
+        Excentricidad orbital.
+    omega : float
+        Argumento del periastro [rad].
+
+    Returns
+    -------
+    theta : float or ndarray
+        Ángulo orbital verdadero + omega [rad].
+    D : float or ndarray
+        Separación orbital normalizada al semieje mayor.
+    """
     if e==0:
         theta = 2*pi*phase
         D = np.ones_like(phase)
@@ -36,64 +73,213 @@ def kepler(phase, e, omega):
         M = phase*2*pi
 
         E = newton(f_E, M, fprime=fp_E, args=(e,M))
-        
-        # D = 1 - e*cos(E)
+
         nu = 2 * np.arctan(sqrt((1+e)/(1-e)) * np.tan(E/2))
         D = (1-e**2)/(1+e*cos(nu))
-        theta = nu + omega #- pi/2
+        theta = nu + omega
 
     return theta, D
 
 # ROCHE
 
 def omg(r, q, lda, nu, D=1, omg0=0):
+    """
+    Potencial de Roche de la primaria en coordenadas esféricas (r, lda, nu).
 
+    lda = cos(eta), nu = sin(eta)·sin(phi), donde eta y phi son los ángulos
+    polar y azimutal en el frame de la primaria.
+
+    Parameters
+    ----------
+    r : float
+        Distancia radial desde la primaria [unidades de separación orbital].
+    q : float
+        Razón de masas M2/M1.
+    lda : float
+        cos(eta): coseno del ángulo polar.
+    nu : float
+        sin(eta)·sin(phi): componente azimutal del ángulo polar.
+    D : float
+        Separación orbital normalizada (default: 1).
+    omg0 : float
+        Valor de referencia del potencial (default: 0); se resta al resultado.
+
+    Returns
+    -------
+    float
+        Valor del potencial Ω(r) - omg0.
+    """
     return 1/r + q * (1/sqrt(D**2+r**2-2*lda*r*D) - lda*r/D**2) + (1+q)/2 * r**2 * (1-nu**2) - omg0
 
 def omg2(r, q, lda, nu, D=1, omg0=0):
+    """
+    Potencial de Roche de la secundaria (equivalente a omg con q → 1/q).
 
+    Parameters
+    ----------
+    r, q, lda, nu, D, omg0 : ver ``omg``.
+
+    Returns
+    -------
+    float
+        Potencial de Roche en el frame de la secundaria.
+    """
     return omg(r, q, lda, nu, D)/q + 1/2*(q-1)/q - omg0
 
 def omgcuad(x, y, z, q, D=1):
+    """
+    Potencial de Roche de la primaria en coordenadas cartesianas.
 
+    Parameters
+    ----------
+    x, y, z : float
+        Coordenadas cartesianas en el frame de la primaria.
+    q : float
+        Razón de masas M2/M1.
+    D : float
+        Separación orbital normalizada (default: 1).
+
+    Returns
+    -------
+    float
+        Valor del potencial Ω(x, y, z).
+    """
     return 1/sqrt(x**2+y**2+z**2) + q * (1/sqrt((D-x)**2 + y**2 + z**2) - x/D**2) + (q+1)/2 * (x**2+y**2)
 
 def omgcuad2(x, y, z, q, D=1):
+    """
+    Potencial de Roche de la secundaria en coordenadas cartesianas.
 
+    Parameters
+    ----------
+    x, y, z, q, D : ver ``omgcuad``.
+
+    Returns
+    -------
+    float
+        Valor del potencial en el frame de la secundaria.
+    """
     return omgcuad(x, y, z, q, D)/q + 1/2*(q-1)/q
 
 def DomgDx(x, y, z, q, D=1):
+    """
+    Derivada parcial ∂Ω/∂x del potencial de Roche de la primaria.
 
+    Parameters
+    ----------
+    x, y, z, q, D : ver ``omgcuad``.
+
+    Returns
+    -------
+    float
+    """
     return -x/(x**2+y**2+z**2)**(3/2)  +  q * (D-x) / ((D-x)**2+y**2+z**2)**(3/2)  +  (1+q)*x  -  q/D**2
 
 def DomgDx2(x, y, z, q, D=1):
+    """
+    Derivada parcial ∂Ω/∂x del potencial de Roche de la secundaria.
 
+    Parameters
+    ----------
+    x, y, z, q, D : ver ``omgcuad``.
+
+    Returns
+    -------
+    float
+    """
     return -x/(x**2+y**2+z**2)**(3/2)  +  q * (D-x) / ((D-x)**2+y**2+z**2)**(3/2)  -  (1+q)*(1-x)  +  1/D**2
 
 
 def DomgDy(x, y, z, q, D=1):
+    """
+    Derivada parcial ∂Ω/∂y del potencial de Roche de la primaria.
 
+    Parameters
+    ----------
+    x, y, z, q, D : ver ``omgcuad``.
+
+    Returns
+    -------
+    float
+    """
     return -y * (1/(x**2+y**2+z**2)**(3/2)  +  q / ((D-x)**2+y**2+z**2)**(3/2) - (1+q))
 
 def DomgDz(x, y, z, q, D=1):
-    
+    """
+    Derivada parcial ∂Ω/∂z del potencial de Roche de la primaria.
+
+    Parameters
+    ----------
+    x, y, z, q, D : ver ``omgcuad``.
+
+    Returns
+    -------
+    float
+    """
     return -z * (1/(x**2+y**2+z**2)**(3/2) + q / ((D-x)**2+y**2+z**2)**(3/2))
 
 # GRAV
 
 def calc_g(x, y, z, q, D):
+    """
+    Módulo de la gravedad superficial |∇Ω| en un punto de la superficie de Roche.
 
+    Parameters
+    ----------
+    x, y, z : float
+        Coordenadas cartesianas del punto.
+    q : float
+        Razón de masas M2/M1.
+    D : float
+        Separación orbital normalizada.
+
+    Returns
+    -------
+    float
+        Módulo del gradiente del potencial de Roche.
+    """
     return np.sqrt(abs(DomgDx(x,y,z,q,D))**2 + abs(DomgDy(x,y,z,q,D))**2 + abs(DomgDz(x,y,z,q,D))**2)
 
 
 def Dsqrt(cogam, c, d):
-    '''Uso oscurecimiento al limbo de van Hamme ley raiz'''
+    """
+    Factor de oscurecimiento al limbo de van Hamme (ley raíz cuadrada).
 
+    D(γ) = 1 - c·(1 - cos γ) - d·(1 - √cos γ)
+
+    Parameters
+    ----------
+    cogam : float or ndarray
+        cos(γ), ángulo entre la normal y la línea de visión.
+    c, d : float
+        Coeficientes de oscurecimiento al limbo.
+
+    Returns
+    -------
+    float or ndarray
+        Factor de oscurecimiento en cada elemento.
+    """
     return 1-c*(1-cogam)-d*(1-sqrt(cogam))
 
 
 def cosgamma(theta, irad, l, m, n):
+    """
+    Coseno del ángulo entre la normal exterior y la dirección al observador.
 
+    Parameters
+    ----------
+    theta : float
+        Ángulo orbital que define la dirección al observador [rad].
+    irad : float
+        Inclinación orbital [rad].
+    l, m, n : ndarray
+        Componentes de la normal exterior en cada elemento de superficie.
+
+    Returns
+    -------
+    ndarray
+        cos(γ) para cada elemento; positivo indica cara visible.
+    """
     return -sin(irad)*(l*cos(theta)+m*sin(theta)) + n*cos(irad)
 
 
@@ -180,16 +366,50 @@ def eclip(theta_A, irad, xA, yA, zA, xB_common, yB_common, zB_common):
     return eclip_mask
 
 def B(lda, T):
+    """
+    Función de Planck proporcional (sin prefactor 2hc²/λ⁵).
 
-    # return 2*h*c**2/(lda**5) / (np.exp(h*c/(lda*kB*T)) - 1)
+    Retorna el factor de distribución espectral de Bose-Einstein, suficiente
+    para calcular flujos relativos normalizados.
+
+    Parameters
+    ----------
+    lda : float
+        Longitud de onda [µm * 10000] (es decir, en unidades de 10⁻⁴ µm = Å·10).
+    T : float or ndarray
+        Temperatura [K / 1000] (es decir, en unidades de kK).
+
+    Returns
+    -------
+    float or ndarray
+        Factor de Planck proporcional a la intensidad específica.
+    """
     return 1 / (np.exp(h*c/(lda/10000*kB*T/1000)) -1)
 
 
 # NORMAL
 
 def norm(x, y, z, q, D):
+    """
+    Componentes de la normal exterior unitaria en un punto de la superficie de Roche.
 
-    mod_grad = calc_g(x,y,z,q,D)   
+    La normal exterior apunta en la dirección de -∇Ω normalizado.
+
+    Parameters
+    ----------
+    x, y, z : float
+        Coordenadas cartesianas del punto.
+    q : float
+        Razón de masas M2/M1.
+    D : float
+        Separación orbital normalizada.
+
+    Returns
+    -------
+    l, m, n : float
+        Componentes (x, y, z) del vector normal unitario exterior.
+    """
+    mod_grad = calc_g(x,y,z,q,D)
 
     l = -DomgDx(x,y,z,q,D)/mod_grad
     m = -DomgDy(x,y,z,q,D)/mod_grad
@@ -372,6 +592,30 @@ def tau(ptA, rS, vinf, Mpunto, beta, ze=0.5, sec=False):
 
 # Pasar posiciones a sistema Antokhina13
 def r2rA(r, theta, irad, comp):
+    """
+    Transforma un punto de la superficie de Roche al frame del viento (Antokhina 2013).
+
+    Convierte coordenadas del frame co-rotante de la componente ``comp`` al
+    frame proyectado sobre la línea de visión, con el eje z apuntando al observador.
+
+    Parameters
+    ----------
+    r : array_like, shape (3,)
+        Posición (x, y, z) en el frame co-rotante de la componente.
+    theta : float
+        Ángulo orbital actual [rad] (define la dirección al observador).
+    irad : float
+        Inclinación orbital [rad].
+    comp : int
+        1 → primaria (centrada en el origen, compañera en x=D).
+        2 → secundaria (centrada en el origen, compañera en x=D).
+
+    Returns
+    -------
+    ndarray, shape (3,)
+        Posición en el frame del viento [unidades de separación orbital].
+        El eje z apunta hacia el observador.
+    """
     if comp==1:
         # Primaria a (1,0)
         x = 1 - r[0]
