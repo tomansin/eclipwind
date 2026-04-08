@@ -64,10 +64,15 @@ class Binary:
         self.N1    = params["N1"]
         self.N2    = params["N2"]
 
-        if self.e == 0:
-            D = 1
-            self.roche1 = Roche(self.q,       self.mu1, D, self.N1)
-            self.roche2 = Roche(1 / self.q,   self.mu2, D, self.N2)
+        if self.e != 0:
+            raise NotImplementedError(
+                f"Órbitas excéntricas (e={self.e}) no están implementadas. "
+                "Solo se admite e=0."
+            )
+
+        D = 1
+        self.roche1 = Roche(self.q,     self.mu1, D, self.N1)
+        self.roche2 = Roche(1 / self.q, self.mu2, D, self.N2)
 
     # ------------------------------------------------------------------
     # Flujo en cuadratura (fase 0.25)
