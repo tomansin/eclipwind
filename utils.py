@@ -600,8 +600,9 @@ def r2rA(r, theta, irad, comp):
 
     Parameters
     ----------
-    r : array_like, shape (3,)
-        Posición (x, y, z) en el frame co-rotante de la componente.
+    r : array_like, shape (3,) or (3, N)
+        Posición(es) (x, y, z) en el frame co-rotante de la componente.
+        Si es (3, N), transforma N puntos simultáneamente.
     theta : float
         Ángulo orbital actual [rad] (define la dirección al observador).
     irad : float
@@ -612,16 +613,15 @@ def r2rA(r, theta, irad, comp):
 
     Returns
     -------
-    ndarray, shape (3,)
-        Posición en el frame del viento [unidades de separación orbital].
+    ndarray, shape (3,) o (3, N)
+        Posición(es) en el frame del viento [unidades de separación orbital].
         El eje z apunta hacia el observador.
     """
-    if comp==1:
-        # Primaria a (1,0)
+    if comp == 1:
         x = 1 - r[0]
-        y = - r[1]
+        y = -r[1]
         z = r[2]
-    if comp==2:
+    elif comp == 2:
         x = r[0]
         y = r[1]
         z = r[2]

@@ -13,7 +13,6 @@ from .utils import (
     pi, cos, sin, sqrt, sigmaB,
     omg, omgcuad,
     DomgDx, DomgDy, DomgDz,
-    calc_g,
 )
 
 
@@ -82,7 +81,12 @@ class Roche:
         self.omg = omg(self.Rp, self.q, 0, 1, D=self.D)
 
     def _discretize_surface(self):
-        """Genera la grilla de elementos de superficie sobre el lóbulo de Roche."""
+        """Genera la grilla de elementos de superficie sobre el lóbulo de Roche.
+
+        El bucle externo recorre los N anillos de latitud (etas). Para cada anillo
+        se calculan todos los Mk elementos azimutalles en paralelo con NumPy:
+        newton acepta arrays, y las derivadas del potencial ya son vectorizadas.
+        """
         N = self.N
         q = self.q
         D = self.D
@@ -93,10 +97,7 @@ class Roche:
         etas = pi * (ks - 0.5) / N
         deta = pi / N
 
-        ldars, murs, nurs, rs = [], [], [], []
-        xs, ys, zs = [], [], []
-        gs, dSs = [], []
-        ls, ms, ns = [], [], []
+        chunks = []  # cada elemento es un dict con arrays del anillo
 
         for eta in etas:
             Mk = 1 + int(1.3 * N * sin(eta))
@@ -104,42 +105,48 @@ class Roche:
             phis = 2 * pi * (js - 0.5) / Mk
             dphi = 2 * pi / Mk
 
-            for phi in phis:
-                ldar = cos(eta)
-                mur_ = sin(eta) * cos(phi)
-                nur_ = sin(eta) * sin(phi)
+            ldar = cos(eta)                    # escalar, igual para todo el anillo
+            mur = sin(eta) * cos(phis)         # (Mk,)
+            nur = sin(eta) * sin(phis)         # (Mk,)
 
-                r = newton(omg, Rp, args=(q, ldar, nur_, D, omg0))
+            # Resolver omg(r) = 0 para todos los phis del anillo a la vez
+            r = newton(omg, np.full(Mk, Rp), args=(q, ldar, nur, D, omg0))
 
-                x = r * ldar
-                y = r * mur_
-                z = r * nur_
+            x = r * ldar
+            y = r * mur
+            z = r * nur
 
-                g = calc_g(x, y, z, q, D)
-                gl = -DomgDx(x, y, z, q, D) / g
-                gm = -DomgDy(x, y, z, q, D) / g
-                gn = -DomgDz(x, y, z, q, D) / g
+            gx = DomgDx(x, y, z, q, D)
+            gy = DomgDy(x, y, z, q, D)
+            gz = DomgDz(x, y, z, q, D)
+            g  = np.sqrt(gx**2 + gy**2 + gz**2)
 
-                dS = r**2 * sin(eta) * deta * dphi / (ldar * gl + mur_ * gm + nur_ * gn)
+            gl = -gx / g
+            gm = -gy / g
+            gn = -gz / g
 
-                ldars.append(ldar); murs.append(mur_); nurs.append(nur_)
-                rs.append(r)
-                xs.append(x); ys.append(y); zs.append(z)
-                gs.append(g); dSs.append(dS)
-                ls.append(gl); ms.append(gm); ns.append(gn)
+            dS = r**2 * sin(eta) * deta * dphi / (ldar * gl + mur * gm + nur * gn)
 
-        self.ldar = np.array(ldars)
-        self.mur  = np.array(murs)
-        self.nur  = np.array(nurs)
-        self.r    = np.array(rs)
-        self.x    = np.array(xs)
-        self.y    = np.array(ys)
-        self.z    = np.array(zs)
-        self.l    = np.array(ls)
-        self.m    = np.array(ms)
-        self.n    = np.array(ns)
-        self.g    = np.array(gs)
-        self.dS   = np.array(dSs)
+            chunks.append({
+                "ldar": np.full(Mk, ldar),
+                "mur": mur, "nur": nur, "r": r,
+                "x": x, "y": y, "z": z,
+                "l": gl, "m": gm, "n": gn,
+                "g": g, "dS": dS,
+            })
+
+        self.ldar = np.concatenate([c["ldar"] for c in chunks])
+        self.mur  = np.concatenate([c["mur"]  for c in chunks])
+        self.nur  = np.concatenate([c["nur"]  for c in chunks])
+        self.r    = np.concatenate([c["r"]    for c in chunks])
+        self.x    = np.concatenate([c["x"]    for c in chunks])
+        self.y    = np.concatenate([c["y"]    for c in chunks])
+        self.z    = np.concatenate([c["z"]    for c in chunks])
+        self.l    = np.concatenate([c["l"]    for c in chunks])
+        self.m    = np.concatenate([c["m"]    for c in chunks])
+        self.n    = np.concatenate([c["n"]    for c in chunks])
+        self.g    = np.concatenate([c["g"]    for c in chunks])
+        self.dS   = np.concatenate([c["dS"]   for c in chunks])
 
     # ------------------------------------------------------------------
     # Temperatura
