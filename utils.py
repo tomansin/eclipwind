@@ -25,10 +25,10 @@ pi = np.pi
 cos = np.cos
 sin = np.sin
 sqrt = np.sqrt
-kB = 1.380649                # E-23 #j/K
-h = 6.62607015               # E-34 # j*s
-c = 2.99792458               # m*s
-sigmaB = 5.670373E-8         # W*m^-1*K^-4
+kB = 1.380649                # ×10⁻²³ J/K  (constante de Boltzmann)
+h = 6.62607015               # ×10⁻³⁴ J·s  (constante de Planck)
+c = 2.99792458               # ×10⁸  m/s   (velocidad de la luz)
+sigmaB = 5.670373E-8         # W·m⁻²·K⁻⁴  (constante de Stefan-Boltzmann)
 sigmaT = 6.6524587321E-29    # m2
 G = 6.6743E-11               # N*m2/kg2=m3/kg/s2
 mp = 1.67262192369E-27       # kg
@@ -146,21 +146,6 @@ def omgcuad(x, y, z, q, D=1):
     """
     return 1/sqrt(x**2+y**2+z**2) + q * (1/sqrt((D-x)**2 + y**2 + z**2) - x/D**2) + (q+1)/2 * (x**2+y**2)
 
-def omgcuad2(x, y, z, q, D=1):
-    """
-    Potencial de Roche de la secundaria en coordenadas cartesianas.
-
-    Parameters
-    ----------
-    x, y, z, q, D : ver ``omgcuad``.
-
-    Returns
-    -------
-    float
-        Valor del potencial en el frame de la secundaria.
-    """
-    return omgcuad(x, y, z, q, D)/q + 1/2*(q-1)/q
-
 def DomgDx(x, y, z, q, D=1):
     """
     Derivada parcial ∂Ω/∂x del potencial de Roche de la primaria.
@@ -174,21 +159,6 @@ def DomgDx(x, y, z, q, D=1):
     float
     """
     return -x/(x**2+y**2+z**2)**(3/2)  +  q * (D-x) / ((D-x)**2+y**2+z**2)**(3/2)  +  (1+q)*x  -  q/D**2
-
-def DomgDx2(x, y, z, q, D=1):
-    """
-    Derivada parcial ∂Ω/∂x del potencial de Roche de la secundaria.
-
-    Parameters
-    ----------
-    x, y, z, q, D : ver ``omgcuad``.
-
-    Returns
-    -------
-    float
-    """
-    return -x/(x**2+y**2+z**2)**(3/2)  +  q * (D-x) / ((D-x)**2+y**2+z**2)**(3/2)  -  (1+q)*(1-x)  +  1/D**2
-
 
 def DomgDy(x, y, z, q, D=1):
     """
@@ -375,48 +345,23 @@ def B(lda, T):
     Parameters
     ----------
     lda : float
-        Longitud de onda [µm * 10000] (es decir, en unidades de 10⁻⁴ µm = Å·10).
+        Longitud de onda [Å].  Ejemplo: 4400 → luz azul (0.44 µm).
     T : float or ndarray
-        Temperatura [K / 1000] (es decir, en unidades de kK).
+        Temperatura [K].
 
     Returns
     -------
     float or ndarray
         Factor de Planck proporcional a la intensidad específica.
+
+    Notes
+    -----
+    Las constantes h, c, kB se almacenan sin sus potencias de 10 (ver módulo).
+    Las divisiones /10000 (Å → µm) y /1000 (K → kK) compensan exactamente
+    esos factores para que el exponente hc/λkT sea adimensional y correcto.
     """
-    return 1 / (np.exp(h*c/(lda/10000*kB*T/1000)) -1)
-
-
-# NORMAL
-
-def norm(x, y, z, q, D):
-    """
-    Componentes de la normal exterior unitaria en un punto de la superficie de Roche.
-
-    La normal exterior apunta en la dirección de -∇Ω normalizado.
-
-    Parameters
-    ----------
-    x, y, z : float
-        Coordenadas cartesianas del punto.
-    q : float
-        Razón de masas M2/M1.
-    D : float
-        Separación orbital normalizada.
-
-    Returns
-    -------
-    l, m, n : float
-        Componentes (x, y, z) del vector normal unitario exterior.
-    """
-    mod_grad = calc_g(x,y,z,q,D)
-
-    l = -DomgDx(x,y,z,q,D)/mod_grad
-    m = -DomgDy(x,y,z,q,D)/mod_grad
-    n = -DomgDz(x,y,z,q,D)/mod_grad
-
-    return l, m, n
-
+    # lda/10000: Å → µm  |  T/1000: K → kK  (ajuste a escala de las constantes)
+    return 1 / (np.exp(h*c / (lda/10000 * kB * T/1000)) - 1)
 
 
 # VIENTO

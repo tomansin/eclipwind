@@ -17,9 +17,9 @@ from .utils import (
 
 
 def LC(binary, lc_params,
-       phases=np.linspace(-0.5, 0.5, 65),
-       w_params={"wind": False},
-       wO_params={"wind": False}):
+       phases=None,
+       w_params=None,
+       wO_params=None):
     """
     Calcula la curva de luz normalizada de un sistema binario.
 
@@ -43,17 +43,22 @@ def LC(binary, lc_params,
     phases : array_like, optional
         Fases orbitales a calcular (default: 65 puntos en [-0.5, 0.5]).
     w_params : dict, optional
-        Parámetros del viento de la secundaria (WR).
-        ``{"wind": False}`` desactiva la absorción por viento.
+        Parámetros del viento de la secundaria (WR). Default: ``{"wind": False}``.
     wO_params : dict, optional
-        Parámetros del viento de la primaria (O).
-        ``{"wind": False}`` desactiva la absorción por viento.
+        Parámetros del viento de la primaria (O). Default: ``{"wind": False}``.
 
     Returns
     -------
     fluxes : ndarray
         Flujo normalizado en cada fase.
     """
+    if phases is None:
+        phases = np.linspace(-0.5, 0.5, 65)
+    if w_params is None:
+        w_params = {"wind": False}
+    if wO_params is None:
+        wO_params = {"wind": False}
+
     roche1 = binary.roche1
     roche2 = binary.roche2
 
