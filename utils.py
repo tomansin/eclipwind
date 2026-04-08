@@ -17,7 +17,7 @@ Referencia: Antokhina (1988, 2013)
 
 import numpy as np
 from scipy.optimize import newton
-from scipy.integrate import quad
+from scipy.integrate import fixed_quad
 from scipy.spatial import ConvexHull
 from matplotlib.path import Path
 
@@ -389,9 +389,7 @@ def V_beta(r, rWR, vinf, beta, V0=10):
     float
         Velocidad en r [km/s].
     """
-    if r <= rWR:
-        return V0
-    return V0 + (vinf - V0) * (1 - rWR / r) ** beta
+    return np.where(r <= rWR, V0, V0 + (vinf - V0) * (1 - rWR / r) ** beta)
 
 # Descripción de la absorción por scattering thomson dada v(r)
 def alfa(r, p, rWR, vinf, Mpunto, beta, ze=0.5):
@@ -458,17 +456,15 @@ def _alfa_s(s, p, rWR, vinf, Mpunto, beta, ze=0.5):
     float
         Valor del integrando en la variable s [m⁻¹].
     """
-    r = sqrt(p**2 + s**2)
-    if r < rWR:
-        return 0.0   # dentro de la estrella: sin viento
+    r = np.sqrt(p**2 + s**2)
     Mpunto_si = Mpunto * Msun / 31557600   # Msun/yr → kg/s
     A = ze * sigmaT * Mpunto_si / (4 * pi * mp)
     v = V_beta(r, rWR, vinf, beta) * 1000  # km/s → m/s
-    return A / (r**2 * v)
+    return np.where(r < rWR, 0.0, A / (r**2 * v))
  
  
 # Calculo de profundidad optica
-def tau(ptA, rS, vinf, Mpunto, beta, ze=0.5, sec=False):
+def _tau_scalar(ptA, rS, vinf, Mpunto, beta, ze=0.5, sec=False):
     """
     Profundidad óptica por scattering Thomson a lo largo de la línea de visión.
  
@@ -511,29 +507,58 @@ def tau(ptA, rS, vinf, Mpunto, beta, ze=0.5, sec=False):
     s_start = sqrt(max(r_start**2 - p**2, 0.0))
  
     args = (p, rS, vinf, Mpunto, beta, ze)
- 
-    # Tramo delantero: s_start → ∞.
-    # Se divide en campo cercano [s_start, s_near] y lejano [s_near, ∞)
-    # para dar más puntos de cuadratura donde el integrando es grande (r ~ rS).
-    s_near = sqrt(max((10 * rS)**2 - p**2, 0.0))
+
+    # Tramo delantero dividido en campo cercano [s_start, s_near] y
+    # lejano [s_near, s_max]. Truncar en s_max = 1000·rS introduce un
+    # error < 0.1 % porque el integrando decae como 1/s² allí.
+    s_near = sqrt(max((10  * rS)**2 - p**2, 0.0))
+    s_max  = sqrt(max((1000 * rS)**2 - p**2, 0.0))
     if s_start < s_near:
-        t_near, _ = quad(_alfa_s, s_start, s_near, args=args, limit=100)
-        t_far,  _ = quad(_alfa_s, s_near,  np.inf, args=args, limit=100)
+        t_near, _ = fixed_quad(_alfa_s, s_start, s_near, args=args, n=40)
+        t_far,  _ = fixed_quad(_alfa_s, s_near,  s_max,  args=args, n=40)
         t = t_near + t_far
     else:
-        t, _ = quad(_alfa_s, s_start, np.inf, args=args, limit=100)
- 
+        t, _ = fixed_quad(_alfa_s, s_start, s_max, args=args, n=40)
+
     # Tramo trasero: rayo que pasa por r = p_eff antes de llegar al observador.
     # p_eff = max(p, rS) evita integrar dentro de la estrella.
     if ptA[2] < 0 and not sec:
         p_eff  = max(p, rS)
         s_peff = sqrt(max(p_eff**2 - p**2, 0.0))
-        s0     = abs(ptA[2])   # = sqrt(r0² - p²)
+        s0     = abs(ptA[2])
         if s_peff < s0:
-            t2, _ = quad(_alfa_s, s_peff, s0, args=args, limit=200)
+            t2, _ = fixed_quad(_alfa_s, s_peff, s0, args=args, n=40)
             t += 2 * t2
- 
+
     return t
+
+
+def tau(ptA, rS, vinf, Mpunto, beta, ze=0.5, sec=False):
+    """
+    Profundidad óptica por scattering Thomson. Versión batch.
+
+    Acepta un único punto ``ptA`` de forma ``(3,)`` o un array de N puntos
+    de forma ``(3, N)``. En el caso batch retorna un array de forma ``(N,)``.
+
+    Parameters
+    ----------
+    ptA : array_like, shape (3,) or (3, N)
+        Posición(es) en el frame del viento [m].
+    rS, vinf, Mpunto, beta, ze, sec : ver ``_tau_scalar``.
+
+    Returns
+    -------
+    float or ndarray of shape (N,)
+        Profundidad óptica integrada para cada punto.
+    """
+    ptA = np.asarray(ptA)
+    if ptA.ndim == 2:
+        return np.array([
+            _tau_scalar(ptA[:, i], rS, vinf, Mpunto, beta, ze, sec)
+            for i in range(ptA.shape[1])
+        ])
+    return _tau_scalar(ptA, rS, vinf, Mpunto, beta, ze, sec)
+
 
 # Pasar posiciones a sistema Antokhina13
 def r2rA(r, theta, irad, comp):

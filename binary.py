@@ -9,7 +9,7 @@ Referencia: Antokhina (1988)
 import numpy as np
 
 from .utils import (
-    pi, sqrt,
+    pi,
     B, Dsqrt, cosgamma,
     tau, r2rA,
     Rsun,
@@ -161,32 +161,28 @@ class Binary:
             zeO   = wO_params.get("ze", 1)
             rO    = self.roche1.Rp * self.a * Rsun
  
-        # --- Primaria ---
-        for i in range(len(dI1)):
-            pt  = np.array([xv1[i], yv1[i], zv1[i]])
-            ptA = r2rA(pt, -pi / 2, self.irad, comp=1) * self.a * Rsun
-            if use_wO:
-                ptAO = r2rA(pt, pi / 2, self.irad, comp=2) * self.a * Rsun
-                if ptAO[2] < 0:
-                    ptAO[2] = 0
-                t = (tau(ptA, rWR, vinf, Mp, beta, ze)
-                     + tau(ptAO, rO, vinfO, MpO, betaO, zeO))
-            else:
-                t = tau(ptA, rWR, vinf, Mp, beta, ze)
-            dI1[i] *= np.exp(-t)
- 
-        # --- Secundaria ---
-        for i in range(len(dI2)):
-            pt  = np.array([xv2[i], yv2[i], zv2[i]])
-            ptA = r2rA(pt, -pi / 2, self.irad, comp=2) * self.a * Rsun
-            if ptA[2] < 0:
-                ptA[2] = 0
-            if use_wO:
-                ptAO = r2rA(pt, pi / 2, self.irad, comp=1) * self.a * Rsun
-                t = (tau(ptA, rWR, vinf, Mp, beta, ze)
-                     + tau(ptAO, rO, vinfO, MpO, betaO, zeO))
-            else:
-                t = tau(ptA, rWR, vinf, Mp, beta, ze, sec=True)
-            dI2[i] *= np.exp(-t)
- 
+        # --- Primaria (batch) ---
+        pts1 = np.array([xv1, yv1, zv1])                                    # (3, N1)
+        ptA1 = r2rA(pts1, -pi / 2, self.irad, comp=1) * self.a * Rsun
+        if use_wO:
+            ptAO1 = r2rA(pts1, pi / 2, self.irad, comp=2) * self.a * Rsun
+            ptAO1[2] = np.maximum(ptAO1[2], 0)
+            t1 = (tau(ptA1, rWR, vinf, Mp, beta, ze)
+                  + tau(ptAO1, rO, vinfO, MpO, betaO, zeO))
+        else:
+            t1 = tau(ptA1, rWR, vinf, Mp, beta, ze)
+        dI1 *= np.exp(-t1)
+
+        # --- Secundaria (batch) ---
+        pts2 = np.array([xv2, yv2, zv2])                                    # (3, N2)
+        ptA2 = r2rA(pts2, -pi / 2, self.irad, comp=2) * self.a * Rsun
+        ptA2[2] = np.maximum(ptA2[2], 0)
+        if use_wO:
+            ptAO2 = r2rA(pts2, pi / 2, self.irad, comp=1) * self.a * Rsun
+            t2 = (tau(ptA2, rWR, vinf, Mp, beta, ze)
+                  + tau(ptAO2, rO, vinfO, MpO, betaO, zeO))
+        else:
+            t2 = tau(ptA2, rWR, vinf, Mp, beta, ze, sec=True)
+        dI2 *= np.exp(-t2)
+
         return dI1, dI2
