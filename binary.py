@@ -31,7 +31,10 @@ class Binary:
 
         - ``p``      : período orbital [días]
         - ``q``      : razón de masas M2/M1
-        - ``a``      : semieje mayor [Rsun]
+        - ``a``      : semieje mayor [Rsun]  (usar ``asini`` como alternativa)
+        - ``asini``  : proyección a·sin(i) [Rsun]; si se provee, ``a`` se deriva
+                       automáticamente de ``asini`` e ``incl``. Útil para
+                       mantener ``a·sin(i)`` fijo al variar ``incl`` en una grilla.
         - ``incl``   : inclinación orbital [grados]
         - ``e``      : excentricidad
         - ``omega``  : argumento del periastro [rad]
@@ -51,10 +54,14 @@ class Binary:
     """
 
     def __init__(self, params):
-        self.p     = params["p"]
-        self.q     = params["q"]
-        self.a     = params["a"]
-        self.irad  = params["incl"] * pi / 180
+        self.p    = params["p"]
+        self.q    = params["q"]
+        self.irad = params["incl"] * pi / 180
+
+        if "asini" in params:
+            self.a = params["asini"] / np.sin(self.irad)
+        else:
+            self.a = params["a"]
         self.e     = params["e"]
         self.omega = params["omega"]
         self.mu1   = params["mu1"]
