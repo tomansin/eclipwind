@@ -161,16 +161,18 @@ def _apply_wind(dI1, dI2,
  
     Modifica ``dI1`` y ``dI2`` in-place y los retorna.
     """
-    vinf = w_params["vinf"]
-    Mp   = w_params["Mp"]
+    vinf = w_params.get("vinf", 1000.0)
+    Mp   = (10 ** w_params["logQ"] * vinf
+            if "logQ" in w_params else 10 ** w_params["logMp"])
     beta = w_params.get("beta", 1)
     ze   = w_params.get("ze", 0.5)
     rWR  = roche2.Rp * binary.a * Rsun
- 
+
     use_wO = wO_params["wind"]
     if use_wO:
-        vinfO = wO_params["vinf"]
-        MpO   = wO_params["Mp"]
+        vinfO = wO_params.get("vinf", 1000.0)
+        MpO   = (10 ** wO_params["logQ"] * vinfO
+                 if "logQ" in wO_params else 10 ** wO_params["logMp"])
         betaO = wO_params.get("beta", 1)
         zeO   = wO_params.get("ze", 1)
         rO    = roche1.Rp * binary.a * Rsun

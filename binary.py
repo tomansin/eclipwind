@@ -154,16 +154,18 @@ class Binary:
                                 xv2, yv2, zv2,
                                 w_params, wO_params):
         """Aplica atenuación por viento estelar en la fase de cuadratura."""
-        vinf = w_params["vinf"]
-        Mp   = w_params["Mp"]
+        vinf = w_params.get("vinf", 1000.0)
+        Mp   = (10 ** w_params["logQ"] * vinf
+                if "logQ" in w_params else 10 ** w_params["logMp"])
         beta = w_params.get("beta", 1)
         ze   = w_params.get("ze", 0.5)
         rWR  = self.roche2.Rp * self.a * Rsun
- 
+
         use_wO = wO_params["wind"]
         if use_wO:
-            vinfO = wO_params["vinf"]
-            MpO   = wO_params["Mp"]
+            vinfO = wO_params.get("vinf", 1000.0)
+            MpO   = (10 ** wO_params["logQ"] * vinfO
+                     if "logQ" in wO_params else 10 ** wO_params["logMp"])
             betaO = wO_params.get("beta", 1)
             zeO   = wO_params.get("ze", 1)
             rO    = self.roche1.Rp * self.a * Rsun
