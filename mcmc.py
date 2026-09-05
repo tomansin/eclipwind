@@ -1,0 +1,1393 @@
+"""
+mcmc.py
+-------
+Ajuste de curvas de luz por MCMC usando emcee.
+
+Reemplaza el enfoque de grillas de chi² con un muestreo bayesiano
+de la distribución posterior de los parámetros.
+"""
+
+import os
+import sys
+import json
+import subprocess
+import time
+from pathlib import Path
+
+import numpy as np
+import matplotlib.pyplot as plt
+import emcee
+
+from .binary import Binary
+from .lc import LC
+from .utils import route_params
+
+
+# ── Funciones de log-probabilidad ────────────────────────────────────────────
+
+
+def _log_prior(theta, param_names, priors, bounds):
+    """Log-prior gaussiano con bounds opcionales."""
+    for i, name in enumerate(param_names):
+        lo, hi = bounds.get(name, (-np.inf, np.inf))
+        if theta[i] < lo or theta[i] > hi:
+            return -np.inf
+    logp = 0.0
+    for i, name in enumerate(param_names):
+        mu, sigma = priors[name]
+        logp += -0.5 * ((theta[i] - mu) / sigma) ** 2
+    return logp
+
+
+def _log_likelihood(
+    theta,
+    param_names,
+    b_params,
+    lc_params,
+    phases,
+    obs_phase,
+    obs_mag,
+    obs_mag_err,
+    w_params,
+    wO_params,
+):
+    """Log-likelihood basado en chi² con jitter aditivo opcional."""
+    jitter = 0.0
+    if "jitter" in param_names:
+        jitter = theta[param_names.index("jitter")]
+
+    mask = [n != "jitter" for n in param_names]
+    theta_clean = theta[mask]
+    names_clean = [n for n in param_names if n != "jitter"]
+
+    bp, wp, wOp = route_params(names_clean, theta_clean, b_params, w_params, wO_params)
+    b = Binary(bp)
+    model_flux = LC(b, lc_params, phases=phases, w_params=wp, wO_params=wOp)
+    model_mag = -2.5 * np.log10(model_flux)
+    model_interp = np.interp(obs_phase, phases, model_mag)
+    sigma_total = np.sqrt(obs_mag_err**2 + jitter**2)
+    chi2 = np.sum(((obs_mag - model_interp) / sigma_total) ** 2)
+    return -0.5 * chi2
+
+
+def _log_posterior(
+    theta,
+    param_names,
+    priors,
+    bounds,
+    b_params,
+    lc_params,
+    phases,
+    obs_phase,
+    obs_mag,
+    obs_mag_err,
+    w_params,
+    wO_params,
+):
+    """Log-posterior = log-prior + log-likelihood."""
+    logp = _log_prior(theta, param_names, priors, bounds)
+    if not np.isfinite(logp):
+        return -np.inf
+    try:
+        logl = _log_likelihood(
+            theta,
+            param_names,
+            b_params,
+            lc_params,
+            phases,
+            obs_phase,
+            obs_mag,
+            obs_mag_err,
+            w_params,
+            wO_params,
+        )
+    except Exception:
+        return -np.inf
+    if not np.isfinite(logl):
+        return -np.inf
+    return logp + logl
+
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+
+
+def _get_flat_samples(result, burnin=None, thin=1, quiet=False):
+    """
+    Extrae muestras aplanadas con burn-in automático u opcional.
+
+    Parameters
+    ----------
+    result : dict
+        Resultado de ``run_mcmc`` (ya cargado).
+    burnin : int or None
+        Pasos a descartar. Si None, se estima automáticamente
+        usando el tiempo de autocorrelación (3τ).
+    thin : int
+        Adelgazamiento.
+    quiet : bool
+        Suprimir mensajes de burn-in (default: False).
+
+    Returns
+    -------
+    flat_samples : ndarray
+    flat_log_prob : ndarray
+    burnin_used : int
+    """
+    chain = result["chain"]
+    log_prob = result["log_prob"]
+    nsteps = chain.shape[0]
+
+    if burnin is None:
+        try:
+            tau = _estimate_tau(chain)
+            burnin = int(3 * np.max(tau))
+            burnin = min(burnin, nsteps - 1)
+            if not quiet:
+                print(
+                    f"Burn-in automático: {burnin} pasos (3τ, τ_max={np.max(tau):.1f})"
+                )
+        except Exception:
+            burnin = max(1, int(0.2 * nsteps))
+            if not quiet:
+                print(
+                    f"Burn-in automático (fallback): {burnin} pasos (20% de la cadena)"
+                )
+
+    flat_samples = chain[burnin::thin].reshape(-1, chain.shape[2])
+    flat_log_prob = log_prob[burnin::thin].flatten()
+    return flat_samples, flat_log_prob, burnin
+
+
+def _estimate_tau(chain):
+    """
+    Estima el tiempo de autocorrelación a partir de la cadena cruda.
+
+    Calcula τ por parámetro usando el estimador de emcee sobre
+    la serie temporal del promedio entre walkers.
+    """
+    # Promedio entre walkers: (nsteps, ndim)
+    mean_chain = chain.mean(axis=1)
+    ndim = mean_chain.shape[1]
+    tau = np.empty(ndim)
+    for i in range(ndim):
+        x = mean_chain[:, i]
+        n = len(x)
+        # Autocorrelación normalizada
+        f = np.fft.rfft(x - x.mean(), n=2 * n)
+        acf = np.fft.irfft(f * np.conj(f), n=2 * n)[:n].real
+        acf /= acf[0]
+        # Integral acumulada (ventana de autocorrelación)
+        tau_sum = 0.0
+        for k in range(1, n // 2):
+            tau_sum += acf[k]
+            if acf[k] < 0:
+                break
+        tau[i] = max(1.0, 2 * tau_sum)
+    return tau
+
+
+def _sample_priors(priors, nsamples=5000):
+    """
+    Muestra vectores de parámetros de los priors.
+
+    Parameters
+    ----------
+    priors : dict
+        ``{nombre: (media, sigma)}``.
+    nsamples : int
+        Cantidad de muestras.
+
+    Returns
+    -------
+    samples : ndarray, shape (nsamples, ndim)
+    """
+    param_names = list(priors.keys())
+    ndim = len(param_names)
+    samples = np.empty((nsamples, ndim))
+    for i, name in enumerate(param_names):
+        mu, sigma = priors[name]
+        samples[:, i] = np.random.normal(mu, sigma, nsamples)
+    return samples
+
+
+def _save_intermediate(
+    sampler,
+    prev_result,
+    param_names,
+    priors,
+    bounds,
+    phases,
+    obs_phase,
+    obs_mag,
+    obs_mag_err,
+    b_params,
+    lc_params,
+    w_params,
+    wO_params,
+    nwalkers,
+    nsteps_done,
+    thin,
+    outfile,
+):
+    chain = sampler.get_chain()
+    log_prob = sampler.get_log_prob()
+    last_state = sampler.get_last_sample()
+    last_coords = last_state.coords
+    last_lp = last_state.log_prob
+
+    nsteps_total = nsteps_done
+    if prev_result is not None:
+        chain = np.concatenate([prev_result["chain"], chain], axis=0)
+        log_prob = np.concatenate([prev_result["log_prob"], log_prob], axis=0)
+        nsteps_total = prev_result["nsteps"] + nsteps_done
+
+    np.savez_compressed(
+        outfile,
+        chain=chain,
+        log_prob=log_prob,
+        param_names=np.array(param_names),
+        priors=np.array(priors, dtype=object),
+        bounds=np.array(bounds, dtype=object) if bounds else np.array({}),
+        phases=phases,
+        phase=obs_phase,
+        mag=obs_mag,
+        mag_err=obs_mag_err,
+        b_params=np.array(b_params, dtype=object),
+        lc_params=np.array(lc_params, dtype=object),
+        w_params=np.array(w_params, dtype=object) if w_params else np.array({}),
+        wO_params=np.array(wO_params, dtype=object) if wO_params else np.array({}),
+        nwalkers=nwalkers,
+        nsteps=nsteps_total,
+        thin=thin,
+        last_sample_coords=last_coords,
+        last_sample_log_prob=last_lp,
+    )
+
+
+# ── Función principal ────────────────────────────────────────────────────────
+
+
+def run_mcmc(
+    b_params,
+    lc_params,
+    priors,
+    phases,
+    obs_data,
+    w_params=None,
+    wO_params=None,
+    bounds=None,
+    nwalkers=None,
+    nsteps=2000,
+    thin=1,
+    p0=None,
+    nthreads=1,
+    progress=True,
+    outfile=None,
+    resume=None,
+    save_interval=None,
+):
+    """
+    Ejecuta un ajuste MCMC de la curva de luz de un sistema binario.
+
+    Parameters
+    ----------
+    b_params : dict
+        Parámetros fijos del sistema binario.
+    lc_params : dict
+        Parámetros fotométricos fijos.
+    priors : dict
+        ``{nombre: (media, sigma)}`` para cada parámetro libre.
+        Los parámetros del binario se nombran directamente (``"mu2"``, ``"incl"``).
+        Los del viento WR llevan prefijo ``"w:"`` (p.ej. ``"w:logMp"``).
+        Los del viento O llevan prefijo ``"wO:"``.
+    phases : ndarray
+        Fases en las que se evalúa el modelo.
+    obs_data : dict
+        Datos observacionales con claves ``'phase'``, ``'mag'``, ``'mag_err'``.
+    w_params : dict, optional
+        Parámetros base del viento WR.
+    wO_params : dict, optional
+        Parámetros base del viento O.
+    bounds : dict, optional
+        ``{nombre: (lo, hi)}`` hard limits. Default: sin límites.
+    nwalkers : int, optional
+        Número de walkers. Default: ``2*ndim + 10``.
+    nsteps : int
+        Número de pasos (default: 2000).
+    thin : int
+        Adelgazamiento de la cadena (default: 1).
+    p0 : array_like or None
+        Posiciones iniciales ``(nwalkers, ndim)``.
+        Si None, se muestrean de los priors.
+    nthreads : int
+        Hilos para multiprocessing (default: 1).
+    progress : bool
+        Mostrar barra de progreso (default: True).
+    outfile : str, optional
+        Ruta del archivo ``.npz`` de salida.
+    resume : dict or str, optional
+        Resultado previo de ``run_mcmc`` o ruta a su ``.npz``.
+        Si se provee, se reanuda desde las posiciones finales de
+        la corrida anterior y se concatenan las cadenas.
+    save_interval : int, optional
+        Si está definido, guarda el estado intermedio cada ``save_interval``
+        pasos en ``outfile``. Permite monitorear el progreso y recuperar
+        la corrida si se interrumpe. Default: None (sin guardado intermedio).
+
+    Returns
+    -------
+    dict
+        Resultado del MCMC con cadenas, datos, metadatos.
+    """
+    obs_phase = obs_data["phase"]
+    obs_mag = obs_data["mag"]
+    obs_mag_err = obs_data["mag_err"]
+
+    param_names = list(priors.keys())
+    ndim = len(param_names)
+
+    if nwalkers is None:
+        nwalkers = 2 * ndim + 10
+
+    if bounds is None:
+        bounds = {}
+
+    # Si se reanuda sin outfile explícito, sobrescribir el mismo archivo
+    if outfile is None and resume is not None:
+        outfile = resume
+
+    prev_result = None
+    if resume is not None:
+        prev_result = _load_result(resume)
+        prev_nwalkers = prev_result["nwalkers"]
+        if nwalkers is not None and nwalkers != prev_nwalkers:
+            raise ValueError(
+                f"nwalkers={nwalkers} no coincide con la corrida previa "
+                f"({prev_nwalkers}). Omití nwalkers o usá el mismo valor."
+            )
+        nwalkers = prev_nwalkers
+        if p0 is None:
+            p0 = prev_result["last_sample_coords"]
+            print(
+                f"Reanudando desde paso {prev_result['nsteps']} "
+                f"({prev_nwalkers} walkers, ndim={ndim})"
+            )
+
+    # Posiciones iniciales
+    if p0 is None:
+        p0 = np.empty((nwalkers, ndim))
+        for i, name in enumerate(param_names):
+            mu, sigma = priors[name]
+            lo, hi = bounds.get(name, (-np.inf, np.inf))
+            for j in range(nwalkers):
+                while True:
+                    val = mu + sigma * 0.1 * np.random.randn()
+                    if lo <= val <= hi:
+                        break
+                p0[j, i] = val
+
+    # Preparar args
+    args = (
+        param_names,
+        priors,
+        bounds,
+        b_params,
+        lc_params,
+        phases,
+        obs_phase,
+        obs_mag,
+        obs_mag_err,
+        w_params,
+        wO_params,
+    )
+
+    # Pool para paralelización
+    pool = None
+    if nthreads > 1:
+        from multiprocessing import Pool
+
+        pool = Pool(nthreads)
+
+    try:
+        sampler = emcee.EnsembleSampler(
+            nwalkers, ndim, _log_posterior, args=args, pool=pool
+        )
+
+        t0 = time.perf_counter()
+        total_chunks = (
+            (nsteps + save_interval - 1) // save_interval if save_interval else 1
+        )
+
+        if save_interval is None:
+            sampler.run_mcmc(p0, nsteps, progress=progress)
+            elapsed = time.perf_counter() - t0
+            print(
+                f"MCMC completado en {elapsed:.1f}s "
+                f"({elapsed / (nwalkers * nsteps) * 1000:.2f} ms/eval)"
+            )
+        else:
+            done = 0
+            for chunk_i in range(total_chunks):
+                chunk_steps = min(save_interval, nsteps - done)
+                sampler.run_mcmc(
+                    p0 if chunk_i == 0 else sampler.get_last_sample().coords,
+                    chunk_steps,
+                    progress=progress,
+                )
+                done += chunk_steps
+                elapsed = time.perf_counter() - t0
+                ms_per = elapsed / (nwalkers * done) * 1000
+                print(
+                    f"  chunk {chunk_i + 1}/{total_chunks}: "
+                    f"{done}/{nsteps} pasos ({ms_per:.2f} ms/eval)"
+                )
+
+                if outfile is not None and done < nsteps:
+                    _save_intermediate(
+                        sampler,
+                        prev_result,
+                        param_names,
+                        priors,
+                        bounds,
+                        phases,
+                        obs_phase,
+                        obs_mag,
+                        obs_mag_err,
+                        b_params,
+                        lc_params,
+                        w_params,
+                        wO_params,
+                        nwalkers,
+                        done,
+                        thin,
+                        outfile,
+                    )
+                    print(f"    → guardado intermedio en {outfile}")
+
+            elapsed = time.perf_counter() - t0
+            print(
+                f"MCMC completado en {elapsed:.1f}s "
+                f"({elapsed / (nwalkers * nsteps) * 1000:.2f} ms/eval)"
+            )
+    finally:
+        if pool is not None:
+            pool.close()
+
+    # Extraer cadenas completas (sin burn-in)
+    chain = sampler.get_chain()  # (nsteps, nwalkers, ndim)
+    log_prob = sampler.get_log_prob()  # (nsteps, nwalkers)
+
+    # Estado final de los walkers (para reanudar)
+    last_state = sampler.get_last_sample()
+    last_coords = last_state.coords
+    last_lp = last_state.log_prob
+
+    # Concatenar con la corrida previa si se reanuda
+    nsteps_total = nsteps
+    if prev_result is not None:
+        chain = np.concatenate([prev_result["chain"], chain], axis=0)
+        log_prob = np.concatenate([prev_result["log_prob"], log_prob], axis=0)
+        nsteps_total = prev_result["nsteps"] + nsteps
+        print(
+            f"Cadenas combinadas: {prev_result['nsteps']} + {nsteps} = {nsteps_total} pasos"
+        )
+
+    result = {
+        "chain": chain,
+        "log_prob": log_prob,
+        "param_names": param_names,
+        "priors": priors,
+        "bounds": bounds,
+        "phases": phases,
+        "phase": obs_phase,
+        "mag": obs_mag,
+        "mag_err": obs_mag_err,
+        "b_params": b_params,
+        "lc_params": lc_params,
+        "w_params": w_params,
+        "wO_params": wO_params,
+        "nwalkers": nwalkers,
+        "nsteps": nsteps_total,
+        "thin": thin,
+        "last_sample_coords": last_coords,
+        "last_sample_log_prob": last_lp,
+    }
+
+    if outfile is not None:
+        np.savez_compressed(
+            outfile,
+            chain=chain,
+            log_prob=log_prob,
+            param_names=np.array(param_names),
+            priors=np.array(priors, dtype=object),
+            bounds=np.array(bounds, dtype=object) if bounds else np.array({}),
+            phases=phases,
+            phase=obs_phase,
+            mag=obs_mag,
+            mag_err=obs_mag_err,
+            b_params=np.array(b_params, dtype=object),
+            lc_params=np.array(lc_params, dtype=object),
+            w_params=np.array(w_params, dtype=object) if w_params else np.array({}),
+            wO_params=np.array(wO_params, dtype=object) if wO_params else np.array({}),
+            nwalkers=nwalkers,
+            nsteps=nsteps_total,
+            thin=thin,
+            last_sample_coords=last_coords,
+            last_sample_log_prob=last_lp,
+        )
+        print(f"Guardado en {outfile}")
+
+    return result
+
+
+# ── Análisis de resultados ───────────────────────────────────────────────────
+
+
+def _load_result(result):
+    """Carga resultado desde dict o archivo .npz."""
+    if isinstance(result, (str, bytes)):
+        data = np.load(result, allow_pickle=True)
+        r = {
+            "chain": data["chain"],
+            "log_prob": data["log_prob"],
+            "param_names": list(data["param_names"]),
+            "phases": data["phases"],
+            "phase": data["phase"],
+            "mag": data["mag"],
+            "mag_err": data["mag_err"],
+            "b_params": data["b_params"].item(),
+            "lc_params": data["lc_params"].item(),
+            "nwalkers": int(data["nwalkers"]),
+            "nsteps": int(data["nsteps"]),
+            "thin": int(data["thin"]),
+        }
+        priors_raw = (
+            data["priors"].item() if data["priors"].ndim == 0 else data["priors"]
+        )
+        r["priors"] = priors_raw if isinstance(priors_raw, dict) else {}
+        bounds_raw = data.get("bounds")
+        if bounds_raw is not None:
+            r["bounds"] = bounds_raw.item() if bounds_raw.ndim == 0 else {}
+        else:
+            r["bounds"] = {}
+        for key in ("w_params", "wO_params"):
+            raw = data.get(key)
+            if raw is not None and raw.ndim == 0:
+                val = raw.item()
+                r[key] = val if val else None
+            else:
+                r[key] = None
+        r["last_sample_coords"] = data.get("last_sample_coords", None)
+        r["last_sample_log_prob"] = data.get("last_sample_log_prob", None)
+        return r
+    return result
+
+
+def best_fit(result, burnin=None):
+    """
+    Encuentra el mejor modelo a partir de las cadenas MCMC.
+
+    Parameters
+    ----------
+    result : dict or str
+        Salida de ``run_mcmc`` o ruta a un archivo ``.npz``.
+    burnin : int or None
+        Pasos a descartar. Si None, se estima automáticamente.
+
+    Returns
+    -------
+    dict
+        ``best`` (percentil 50), ``best_map`` (máximo posterior),
+        ``chi2_best``, ``chi2_red``, ``N_data``, ``N_params``,
+        ``burnin_used``.
+    """
+    r = _load_result(result)
+    param_names = r["param_names"]
+    N_data = len(r["phase"])
+    N_params = len(param_names)
+
+    flat, flat_lp, burnin_used = _get_flat_samples(r, burnin, r.get("thin", 1))
+
+    if len(flat) == 0:
+        raise ValueError(
+            "La cadena no tiene muestras después de burn-in. Aumentá nsteps."
+        )
+
+    # Percentil 50 (mediana)
+    best_vals = np.median(flat, axis=0)
+    best = dict(zip(param_names, best_vals))
+
+    # MAP (máxima probabilidad posterior)
+    idx_map = np.argmax(flat_lp)
+    best_map_vals = flat[idx_map]
+    best_map = dict(zip(param_names, best_map_vals))
+
+    # Chi² del mejor modelo (mediana)
+    bp, wp, wOp = route_params(
+        param_names, best_vals, r["b_params"], r["w_params"], r["wO_params"]
+    )
+    b = Binary(bp)
+    model_flux = LC(b, r["lc_params"], phases=r["phases"], w_params=wp, wO_params=wOp)
+    model_mag = -2.5 * np.log10(model_flux)
+    model_interp = np.interp(r["phase"], r["phases"], model_mag)
+    chi2_best = np.sum(((r["mag"] - model_interp) / r["mag_err"]) ** 2)
+    chi2_red = chi2_best / (N_data - N_params)
+
+    if chi2_red > 1.5:
+        print(f"WARNING: chi2_red = {chi2_red:.2f} >> 1")
+        print(f"  Factor de inflación: sqrt({chi2_red:.2f}) = {np.sqrt(chi2_red):.2f}")
+    elif chi2_red < 0.5:
+        print(f"WARNING: chi2_red = {chi2_red:.2f} << 1")
+    else:
+        print(f"chi2_red = {chi2_red:.3f}  (ajuste aceptable)")
+
+    print(f"\nMejor modelo (mediana):")
+    for name, val in best.items():
+        print(f"  {name} = {val:.4f}")
+    print(f"\nMejor modelo (MAP):")
+    for name, val in best_map.items():
+        print(f"  {name} = {val:.4f}")
+
+    return {
+        "best": best,
+        "best_map": best_map,
+        "chi2_best": chi2_best,
+        "chi2_red": chi2_red,
+        "N_data": N_data,
+        "N_params": N_params,
+        "burnin_used": burnin_used,
+        "flat_samples": flat,
+        "flat_log_prob": flat_lp,
+    }
+
+
+def uncertainties(result, fit=None, burnin=None):
+    """
+    Calcula incertezas a partir de las cadenas MCMC.
+
+    Parameters
+    ----------
+    result : dict or str
+        Salida de ``run_mcmc`` o ruta a un archivo ``.npz``.
+    fit : dict, optional
+        Salida de ``best_fit``. Si se provee, reutiliza las muestras.
+    burnin : int or None
+        Pasos a descartar. Si None, se estima automáticamente.
+
+    Returns
+    -------
+    dict
+        ``{nombre: (valor, err_lo, err_hi)}`` para cada parámetro.
+    """
+    r = _load_result(result)
+    param_names = r["param_names"]
+
+    if fit is not None and "flat_samples" in fit:
+        flat = fit["flat_samples"]
+    else:
+        flat, _, _ = _get_flat_samples(r, burnin, r.get("thin", 1), quiet=True)
+
+    if fit is None:
+        fit = best_fit(r, burnin=burnin)
+
+    best = fit["best"]
+
+    errs = {}
+    print("Incertezas (percentiles 16-50-84):")
+    for i, name in enumerate(param_names):
+        p16, p50, p84 = np.percentile(flat[:, i], [16, 50, 84])
+        err_lo = p50 - p16
+        err_hi = p84 - p50
+        errs[name] = (p50, err_lo, err_hi)
+        print(f"  {name} = {p50:.4f}  -{err_lo:.4f} / +{err_hi:.4f}")
+
+    return errs
+
+
+# ── Gráficos ─────────────────────────────────────────────────────────────────
+
+
+def plot_chains(result, burnin=None, savefig=None):
+    """
+    Grafica las cadenas (trace plots) para cada parámetro.
+
+    Parameters
+    ----------
+    result : dict or str
+        Salida de ``run_mcmc`` o ruta a un archivo ``.npz``.
+    burnin : int or None
+        Pasos a descartar. Si None, se estima automáticamente.
+    savefig : str, optional
+        Si se provee, guarda la figura con ese nombre.
+    """
+    r = _load_result(result)
+    chain = r["chain"]
+    param_names = r["param_names"]
+    ndim = len(param_names)
+
+    _, _, burnin_used = _get_flat_samples(r, burnin, r.get("thin", 1), quiet=True)
+
+    fig, axes = plt.subplots(ndim, 1, figsize=(10, 2.5 * ndim), sharex=True)
+    if ndim == 1:
+        axes = [axes]
+
+    for i, (ax, name) in enumerate(zip(axes, param_names)):
+        for j in range(chain.shape[1]):
+            ax.plot(chain[:, j, i], alpha=0.5, lw=1)
+        ax.axvline(
+            burnin_used, color="k", ls="--", lw=1, label=f"burn-in = {burnin_used}"
+        )
+        ax.set_ylabel(name)
+        ax.legend(fontsize=7, loc="upper right")
+    axes[-1].set_xlabel("Paso")
+    fig.suptitle("Cadenas MCMC", y=1.01)
+    plt.tight_layout()
+    if savefig:
+        fig.savefig(savefig, dpi=150, bbox_inches="tight")
+    plt.show()
+
+
+def plot_lnprob(result, burnin=None, lnprob_cutoff=None, savefig=None):
+    """
+    Grafica ln(probabilidad) vs paso para cada walker.
+
+    Parameters
+    ----------
+    result : dict or str
+        Salida de ``run_mcmc`` o ruta a un archivo ``.npz``.
+    burnin : int or None
+        Pasos a descartar. Si es int, recorta el gráfico desde ese paso.
+        Si None, muestra todos los datos y marca el burn-in estimado.
+    lnprob_cutoff : float, optional
+        Valor mínimo en el eje y (zoom). Si None, se toma del dato.
+    savefig : str, optional
+        Si se provee, guarda la figura con ese nombre.
+    """
+    r = _load_result(result)
+    log_prob = r["log_prob"]
+
+    tau_est = _estimate_tau(r["chain"])
+    burnin_est = int(3 * np.max(tau_est))
+    burnin_est = min(burnin_est, log_prob.shape[0] - 1)
+
+    if burnin is not None:
+        burnin_used = burnin
+        cut_data = True
+    else:
+        burnin_used = burnin_est
+        cut_data = False
+
+    fig, ax = plt.subplots(figsize=(10, 4))
+    if cut_data:
+        plot_data = log_prob[burnin_used:]
+        x_vals = np.arange(burnin_used, log_prob.shape[0])
+    else:
+        plot_data = log_prob
+        x_vals = np.arange(log_prob.shape[0])
+
+    for j in range(log_prob.shape[1]):
+        ax.plot(x_vals, plot_data[:, j], alpha=0.5, lw=1)
+
+    if cut_data:
+        ax.axvline(0, color="k", ls="--", lw=1, label=f"burn-in = {burnin_used}")
+        ax.set_xlabel(f"Paso (desde burn-in = {burnin_used})")
+        ax.set_title("Log-probabilidad por walker (post burn-in)")
+    else:
+        ax.axvline(
+            burnin_est, color="k", ls="--", lw=1, label=f"burn-in auto = {burnin_est}"
+        )
+        ax.set_xlabel("Paso")
+        ax.set_title("Log-probabilidad por walker")
+
+    ax.set_ylabel("ln(prob)")
+    ax.legend(fontsize=7, loc="lower right")
+
+    if lnprob_cutoff is not None:
+        data_max = np.nanmax(plot_data)
+        margin = (data_max - lnprob_cutoff) * 0.05
+        ax.set_ylim(bottom=lnprob_cutoff, top=data_max + margin)
+
+    plt.tight_layout()
+    if savefig:
+        fig.savefig(savefig, dpi=150, bbox_inches="tight")
+    plt.show()
+
+
+def plot_corner(result, fit=None, burnin=None, savefig=None):
+    """
+    Grafica el corner plot (distribuciones marginales y correlaciones).
+
+    Requiere el paquete ``corner``.
+
+    Parameters
+    ----------
+    result : dict or str
+        Salida de ``run_mcmc`` o ruta a un archivo ``.npz``.
+    fit : dict, optional
+        Salida de ``best_fit``.
+    burnin : int or None
+        Pasos a descartar. Si None, se estima automáticamente.
+    savefig : str, optional
+        Si se provee, guarda la figura con ese nombre.
+    """
+    import corner
+
+    r = _load_result(result)
+    param_names = r["param_names"]
+
+    if fit is not None and "flat_samples" in fit:
+        flat = fit["flat_samples"]
+    else:
+        flat, _, _ = _get_flat_samples(r, burnin, r.get("thin", 1), quiet=True)
+
+    if fit is None:
+        fit = best_fit(r, burnin=burnin)
+
+    best = fit["best"]
+    truths = [best[name] for name in param_names]
+
+    fig = corner.corner(
+        flat,
+        labels=param_names,
+        quantiles=[0.16, 0.5, 0.84],
+        show_titles=True,
+        title_kwargs={"fontsize": 9},
+    )
+    if savefig:
+        fig.savefig(savefig, dpi=150, bbox_inches="tight")
+    plt.show()
+
+
+def plot_priors(priors, nsamples=5000, savefig=None):
+    """
+    Grafica las distribuciones de los priors como corner plot.
+
+    Útil para visualizar los priors antes de correr el MCMC.
+
+    Parameters
+    ----------
+    priors : dict
+        ``{nombre: (media, sigma)}`` para cada parámetro.
+    nsamples : int
+        Cantidad de muestras para aproximar las distribuciones (default: 5000).
+    savefig : str, optional
+        Si se provee, guarda la figura con ese nombre.
+    """
+    import corner
+
+    param_names = list(priors.keys())
+    samples = _sample_priors(priors, nsamples)
+
+    fig = corner.corner(
+        samples,
+        labels=param_names,
+        quantiles=[0.16, 0.5, 0.84],
+        show_titles=True,
+        title_kwargs={"fontsize": 9},
+    )
+    if savefig:
+        fig.savefig(savefig, dpi=150, bbox_inches="tight")
+    plt.show()
+
+
+def plot_lc(result, fit=None, burnin=None, nsamples=200, savefig=None):
+    """
+    Grafica la curva del mejor modelo con banda de incertezas.
+
+    Parameters
+    ----------
+    result : dict or str
+        Salida de ``run_mcmc`` o ruta a un archivo ``.npz``.
+    fit : dict, optional
+        Salida de ``best_fit``.
+    burnin : int or None
+        Pasos a descartar. Si None, se estima automáticamente.
+    nsamples : int
+        Modelos del posterior para la banda de incertezas (default: 200).
+    savefig : str, optional
+        Si se provee, guarda la figura con ese nombre.
+    """
+    r = _load_result(result)
+
+    if fit is not None and "flat_samples" in fit:
+        flat = fit["flat_samples"]
+    else:
+        flat, _, _ = _get_flat_samples(r, burnin, r.get("thin", 1), quiet=True)
+
+    if fit is None:
+        fit = best_fit(r, burnin=burnin)
+
+    phases = r["phases"]
+    phases2 = np.concatenate([phases, phases + 1])
+    obs_phase = r["phase"]
+    obs_mag = r["mag"]
+    obs_mag_err = r["mag_err"]
+    if not (obs_phase.shape == obs_mag.shape == obs_mag_err.shape):
+        raise ValueError(
+            f"Dimensiones de datos inconsistentes: "
+            f"phase={obs_phase.shape}, mag={obs_mag.shape}, mag_err={obs_mag_err.shape}"
+        )
+    obs_phase2 = np.concatenate([obs_phase, obs_phase + 1])
+    obs_mag2 = np.concatenate([obs_mag, obs_mag])
+    obs_mag_err2 = np.concatenate([obs_mag_err, obs_mag_err])
+    param_names = r["param_names"]
+    b_params = r["b_params"]
+    lc_params = r["lc_params"]
+    w_params = r.get("w_params")
+    wO_params = r.get("wO_params")
+    best = fit["best"]
+    chi2_red = fit["chi2_red"]
+
+    # Mejor modelo (mediana)
+    best_vals = [best[name] for name in param_names]
+    bp, wp, wOp = route_params(param_names, best_vals, b_params, w_params, wO_params)
+    b = Binary(bp)
+    best_flux = LC(b, lc_params, phases=phases, w_params=wp, wO_params=wOp)
+    best_mag = -2.5 * np.log10(best_flux)
+
+    # Banda de incertezas
+    idx_samples = np.random.choice(
+        len(flat), size=min(nsamples, len(flat)), replace=False
+    )
+    mag_samples = np.empty((len(idx_samples), len(phases)))
+    for k, idx in enumerate(idx_samples):
+        try:
+            bp_s, wp_s, wOp_s = route_params(
+                param_names, flat[idx], b_params, w_params, wO_params
+            )
+            b_s = Binary(bp_s)
+            flux_s = LC(b_s, lc_params, phases=phases, w_params=wp_s, wO_params=wOp_s)
+            mag_samples[k] = -2.5 * np.log10(flux_s)
+        except Exception:
+            mag_samples[k] = np.nan
+
+    mag_lo = np.nanpercentile(mag_samples, 16, axis=0)
+    mag_hi = np.nanpercentile(mag_samples, 84, axis=0)
+
+    # Replicar para -0.5 a 1.5
+    best_mag2 = np.concatenate([best_mag, best_mag])
+    mag_lo2 = np.concatenate([mag_lo, mag_lo])
+    mag_hi2 = np.concatenate([mag_hi, mag_hi])
+
+    # Gráfico
+    fig, (ax1, ax2) = plt.subplots(
+        2,
+        1,
+        figsize=(8, 6),
+        gridspec_kw={"height_ratios": [3, 1]},
+        sharex=True,
+    )
+    # Datos primero (semi-transparentes)
+    ax1.errorbar(
+        obs_phase2,
+        obs_mag2,
+        yerr=obs_mag_err2,
+        fmt=".k",
+        alpha=0.6,
+        zorder=1,
+        ms=2,
+        label="datos",
+    )
+    # Sombra encima de los datos
+    ax1.fill_between(
+        phases2, mag_lo2, mag_hi2, color="C0", alpha=0.4, zorder=2, label="incertezas"
+    )
+    ax1.plot(phases2, best_mag2, "r-", lw=1.5, zorder=3, label="mejor modelo")
+    ax1.invert_yaxis()
+    ax1.set_ylabel("magnitud")
+    ax1.legend()
+
+    # Residuos: banda suave centrada en 0 (evaluada en grilla del modelo)
+    dev_lo = best_mag2 - mag_hi2
+    dev_hi = best_mag2 - mag_lo2
+    resid_med = obs_mag2 - np.interp(obs_phase2, phases2, best_mag2)
+    # Datos primero (semi-transparentes)
+    ax2.errorbar(
+        obs_phase2, resid_med, yerr=obs_mag_err2, ms=2, fmt=".k", alpha=0.6, zorder=1
+    )
+    # Sombra encima de los datos
+    ax2.fill_between(phases2, dev_lo, dev_hi, color="C0", alpha=0.4, zorder=2)
+    ax2.axhline(0, color="r", lw=1)
+    ax2.set_ylabel("residuos")
+    ax2.set_xlabel("fase")
+    fig.suptitle(f"$\\chi^2_{{\\mathrm{{red}}}} = {chi2_red:.3f}$", y=1.01)
+    plt.tight_layout()
+    if savefig:
+        fig.savefig(savefig, dpi=150, bbox_inches="tight")
+    plt.show()
+
+
+def plot_prior_predictive(
+    b_params,
+    lc_params,
+    priors,
+    phases,
+    obs_data,
+    w_params=None,
+    wO_params=None,
+    bounds=None,
+    nsamples=200,
+    ax=None,
+    savefig=None,
+):
+    """
+    Grafica el prior predictivo: banda sombreada de modelos sampleados
+    de los priors sobre los datos.
+
+    Útil como chequeo previo: muestra qué rango de curvas esperan los
+    priors antes de ver los datos.
+
+    Parameters
+    ----------
+    b_params : dict
+        Parámetros fijos del sistema binario.
+    lc_params : dict
+        Parámetros fotométricos fijos.
+    priors : dict
+        ``{nombre: (media, sigma)}`` para cada parámetro libre.
+    phases : ndarray
+        Fases en las que se evalúa el modelo.
+    obs_data : dict
+        Datos observacionales con claves ``'phase'``, ``'mag'``, ``'mag_err'``.
+    w_params : dict, optional
+        Parámetros base del viento WR.
+    wO_params : dict, optional
+        Parámetros base del viento O.
+    bounds : dict, optional
+        ``{nombre: (lo, hi)}`` hard limits.
+    nsamples : int
+        Cantidad de curvas a muestrear (default: 200).
+    ax : matplotlib.axes.Axes, optional
+        Eje donde graficar. Si None, se crea uno nuevo.
+    savefig : str, optional
+        Si se provee, guarda la figura con ese nombre.
+    """
+    if bounds is None:
+        bounds = {}
+
+    obs_phase = obs_data["phase"]
+    obs_mag = obs_data["mag"]
+    obs_mag_err = obs_data["mag_err"]
+    if not (obs_phase.shape == obs_mag.shape == obs_mag_err.shape):
+        raise ValueError(
+            f"Dimensiones de datos inconsistentes: "
+            f"phase={obs_phase.shape}, mag={obs_mag.shape}, mag_err={obs_mag_err.shape}"
+        )
+    obs_phase2 = np.concatenate([obs_phase, obs_phase + 1])
+    obs_mag2 = np.concatenate([obs_mag, obs_mag])
+    obs_mag_err2 = np.concatenate([obs_mag_err, obs_mag_err])
+    param_names = list(priors.keys())
+
+    phases2 = np.concatenate([phases, phases + 1])
+
+    if ax is None:
+        fig, (ax, ax2) = plt.subplots(
+            2,
+            1,
+            figsize=(8, 6),
+            gridspec_kw={"height_ratios": [3, 1]},
+            sharex=True,
+        )
+    else:
+        fig = ax.get_figure()
+        ax2 = None
+
+    ok = 0
+    fail = 0
+    mag_samples = []
+    for _ in range(nsamples):
+        # Muestrear parámetros de los priors
+        theta = np.empty(len(param_names))
+        skip = False
+        for i, name in enumerate(param_names):
+            mu, sigma = priors[name]
+            val = np.random.normal(mu, sigma)
+            lo, hi = bounds.get(name, (-np.inf, np.inf))
+            if val < lo or val > hi:
+                skip = True
+                break
+            theta[i] = val
+        if skip:
+            continue
+
+        try:
+            bp, wp, wOp = route_params(
+                param_names, theta, b_params, w_params, wO_params
+            )
+            b = Binary(bp)
+            flux = LC(b, lc_params, phases=phases, w_params=wp, wO_params=wOp)
+            mag = -2.5 * np.log10(flux)
+            mag_samples.append(mag)
+            ok += 1
+        except Exception:
+            fail += 1
+            continue
+
+    if len(mag_samples) >= 2:
+        mag_samples = np.array(mag_samples)
+        mag_lo, mag_med, mag_hi = np.percentile(mag_samples, [16, 50, 84], axis=0)
+        mag_lo2 = np.concatenate([mag_lo, mag_lo])
+        mag_med2 = np.concatenate([mag_med, mag_med])
+        mag_hi2 = np.concatenate([mag_hi, mag_hi])
+        # Datos primero (semi-transparentes)
+        ax.errorbar(
+            obs_phase2,
+            obs_mag2,
+            yerr=obs_mag_err2,
+            fmt=".k",
+            alpha=0.6,
+            zorder=1,
+            ms=2,
+            lw=0.8,
+            label="datos",
+        )
+        # Sombra encima de los datos
+        ax.fill_between(
+            phases2,
+            mag_lo2,
+            mag_hi2,
+            color="C0",
+            alpha=0.4,
+            zorder=2,
+            label="prior (16-84)",
+        )
+        ax.plot(phases2, mag_med2, color="C0", lw=1, zorder=3, label="mediana prior")
+    else:
+        ax.errorbar(
+            obs_phase2,
+            obs_mag2,
+            yerr=obs_mag_err2,
+            fmt=".k",
+            alpha=0.6,
+            ms=2,
+            lw=0.8,
+            label="datos",
+        )
+
+    ax.invert_yaxis()
+    ax.set_ylabel("magnitud")
+    ax.set_title(f"Prior predictivo ({ok} modelos, {fail} fallidos)", fontsize=9)
+
+    if ax2 is not None and len(mag_samples) >= 2:
+        # Banda de incertidumbre del modelo (suave, centrada en 0): cuánto
+        # puede desviarse el modelo de su mediana. Evaluada en la grilla
+        # del modelo, no punto por punto.
+        dev_lo = mag_med2 - mag_hi2
+        dev_hi = mag_med2 - mag_lo2
+        # Residuos de los datos respecto a la mediana del modelo
+        resid = obs_mag2 - np.interp(obs_phase2, phases2, mag_med2)
+        # Datos primero (semi-transparentes)
+        ax2.errorbar(
+            obs_phase2,
+            resid,
+            yerr=obs_mag_err2,
+            fmt=".k",
+            alpha=0.6,
+            zorder=1,
+            ms=2,
+            lw=0.8,
+        )
+        # Sombra encima de los datos
+        ax2.fill_between(phases2, dev_lo, dev_hi, color="C0", alpha=0.4, zorder=2)
+        ax2.axhline(0, color="C0", lw=1)
+        ax2.set_ylabel("residuos")
+        ax2.set_xlabel("fase")
+
+    plt.tight_layout()
+    if savefig:
+        fig.savefig(savefig, dpi=150, bbox_inches="tight")
+    plt.show()
+
+
+# ── Generación de scripts ────────────────────────────────────────────────────
+
+
+class _NumpyEncoder(json.JSONEncoder):
+    def default(self, obj):
+        if hasattr(obj, "item"):
+            return obj.item()
+        return super().default(obj)
+
+
+def _write_mcmc_script(kwargs, script_path):
+    """Serializa kwargs de run_mcmc sin pickle (npz + json)."""
+    script_path = Path(script_path).resolve()
+    npz_path = script_path.with_suffix(".npz")
+    json_path = script_path.with_suffix(".json")
+    pkg_parent = str(Path(__file__).resolve().parent.parent)
+    python_bin = sys.executable
+
+    # Guardar arrays en npz
+    arrays = {
+        "phases": kwargs["phases"],
+        "obs_phase": kwargs["obs_data"]["phase"],
+        "obs_mag": kwargs["obs_data"]["mag"],
+        "obs_mag_err": kwargs["obs_data"]["mag_err"],
+    }
+    # Guardar priores como arrays
+    priors = kwargs["priors"]
+    for name, (mu, sigma) in priors.items():
+        safe = name.replace(":", "_")
+        arrays[f"prior_{safe}"] = np.array([mu, sigma])
+
+    np.savez_compressed(npz_path, **arrays)
+
+    resume_raw = kwargs.get("resume")
+    if resume_raw is not None:
+        if isinstance(resume_raw, dict):
+            raise ValueError(
+                "resume debe ser la ruta al archivo .npz, no el dict de resultado. "
+                "Usá resume='mcmc_result.npz' en vez de resume=result."
+            )
+        resume_val = str(Path(resume_raw).resolve())
+    else:
+        resume_val = None
+
+    meta = {
+        "b_params": kwargs["b_params"],
+        "lc_params": kwargs["lc_params"],
+        "w_params": kwargs.get("w_params"),
+        "wO_params": kwargs.get("wO_params"),
+        "priors": priors,
+        "bounds": kwargs.get("bounds", {}),
+        "nwalkers": kwargs.get("nwalkers"),
+        "nsteps": kwargs.get("nsteps", 2000),
+        "thin": kwargs.get("thin", 1),
+        "nthreads": kwargs.get("nthreads", 1),
+        "outfile": kwargs.get("outfile"),
+        "resume": resume_val,
+        "save_interval": kwargs.get("save_interval"),
+    }
+    with open(json_path, "w") as f:
+        json.dump(meta, f, cls=_NumpyEncoder, indent=2)
+
+    script = (
+        f"#!{python_bin}\n"
+        f"import sys, json\n"
+        f"import matplotlib; matplotlib.use('Agg')\n"
+        f"import numpy as np\n"
+        f"import multiprocessing\n"
+        f"sys.path.insert(0, {pkg_parent!r})\n"
+        f"from eclipwind.mcmc import run_mcmc\n"
+        f"\n"
+        f"if __name__ == '__main__':\n"
+        f"    multiprocessing.freeze_support()\n"
+        f"\n"
+        f"    with open({str(json_path)!r}) as _f:\n"
+        f"        _m = json.load(_f)\n"
+        f"    _d = np.load({str(npz_path)!r})\n"
+        f"\n"
+        f"    _priors = {{n: tuple(_m['priors'][n]) for n in (_m.get('priors') or {{}})}}\n"
+        f"    _bounds = {{n: tuple(v) for n, v in (_m.get('bounds') or {{}}).items()}}\n"
+        f"    _obs = {{'phase': _d['obs_phase'], 'mag': _d['obs_mag'], 'mag_err': _d['obs_mag_err']}}\n"
+        f"\n"
+        f"    print('Priors:')\n"
+        f"    for _n, (_mu, _sig) in _priors.items():\n"
+        f"        print(f'  {{_n:12s}}  mu={{_mu:.4g}}  sigma={{_sig:.4g}}')\n"
+        f"\n"
+        f"    run_mcmc(\n"
+        f"        _m['b_params'], _m['lc_params'], _priors, _d['phases'], _obs,\n"
+        f"        w_params=_m['w_params'], wO_params=_m['wO_params'],\n"
+        f"        bounds=_bounds,\n"
+        f"        nwalkers=_m['nwalkers'], nsteps=_m['nsteps'],\n"
+        f"        thin=_m['thin'],\n"
+        f"        nthreads=_m['nthreads'], outfile=_m['outfile'],\n"
+        f"        resume=_m['resume'],\n"
+        f"        save_interval=_m['save_interval'],\n"
+        f"    )\n"
+    )
+    with open(script_path, "w") as f:
+        f.write(script)
+    os.chmod(script_path, 0o755)
+    return script_path
+
+
+def run_script(script_path):
+    """
+    Lanza un script generado como proceso desconectado.
+
+    Parameters
+    ----------
+    script_path : str or Path
+
+    Returns
+    -------
+    subprocess.Popen
+    """
+    script_path = Path(script_path).resolve()
+    log_path = script_path.with_suffix(".log")
+
+    log_f = open(log_path, "w")
+    proc = subprocess.Popen(
+        [sys.executable, str(script_path)],
+        stdout=log_f,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    log_f.close()
+    print(f"Lanzado PID {proc.pid}  →  log: {log_path}")
+    return proc
+
+
+def make_mcmc_script(
+    b_params,
+    lc_params,
+    priors,
+    phases,
+    obs_data,
+    w_params=None,
+    wO_params=None,
+    bounds=None,
+    nwalkers=None,
+    nsteps=2000,
+    thin=1,
+    nthreads=1,
+    outfile=None,
+    script_path="run_mcmc.py",
+    run=False,
+    resume=None,
+    save_interval=None,
+):
+    """
+    Genera un script Python listo para lanzar ``run_mcmc`` con nohup.
+
+    Parameters
+    ----------
+    script_path : str
+        Ruta del ``.py`` generado.
+    run : bool
+        Si True, lanza el script inmediatamente.
+
+    Returns
+    -------
+    subprocess.Popen or None
+    """
+    # Si se reanuda sin outfile explícito, sobrescribir el mismo archivo
+    if outfile is None and resume is not None:
+        outfile = resume
+    if outfile is None:
+        outfile = "mcmc_result.npz"
+
+    kwargs = dict(
+        b_params=b_params,
+        lc_params=lc_params,
+        priors=priors,
+        phases=phases,
+        obs_data=obs_data,
+        w_params=w_params,
+        wO_params=wO_params,
+        bounds=bounds,
+        nwalkers=nwalkers,
+        nsteps=nsteps,
+        thin=thin,
+        nthreads=nthreads,
+        outfile=outfile,
+        resume=resume,
+        save_interval=save_interval,
+    )
+    path = _write_mcmc_script(kwargs, script_path)
+    log = path.with_suffix(".log")
+    print(f"Script generado: {path}")
+    print(f"Correr con:  nohup {sys.executable} {path} > {log} 2>&1 &")
+    if run:
+        return run_script(path)

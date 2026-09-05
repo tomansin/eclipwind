@@ -604,3 +604,23 @@ def r2rA(r, theta, irad, comp):
     yl = ys
     zl = -xs*sin(-irad) + zs*cos(-irad)
     return  np.array([xl,yl,zl])
+
+
+# PARÁMETROS
+
+def route_params(param_names, combo, b_params, w_params, wO_params):
+    """Distribuye los valores de una combinación a b_params, w_params y wO_params."""
+    b_over  = {}
+    w_over  = {}
+    wO_over = {}
+    for name, val in zip(param_names, combo):
+        if name.startswith("wO:"):
+            wO_over[name[3:]] = val
+        elif name.startswith("w:"):
+            w_over[name[2:]] = val
+        else:
+            b_over[name] = val
+    bp  = {**b_params,  **b_over}
+    wp  = ({**w_params,  **w_over}  if w_params  is not None else None)
+    wOp = ({**wO_params, **wO_over} if wO_params is not None else None)
+    return bp, wp, wOp
