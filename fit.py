@@ -4,8 +4,8 @@ fit.py
 Análisis del mejor modelo a partir de una grilla de chi².
 """
 
-import numpy as np
 import matplotlib.pyplot as plt
+import numpy as np
 from scipy.optimize import curve_fit
 
 from .binary import Binary

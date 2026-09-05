@@ -9,10 +9,15 @@ Referencia: Antokhina (1988)
 import numpy as np
 
 from .utils import (
-    pi,
-    B, Dsqrt, cosgamma, eclip,
-    kepler, tau, r2rA,
+    B,
+    Dsqrt,
     Rsun,
+    cosgamma,
+    eclip,
+    kepler,
+    pi,
+    r2rA,
+    tau,
 )
 
 
@@ -169,6 +174,11 @@ def _apply_wind(dI1, dI2,
     rWR  = roche2.Rp * binary.a * Rsun
 
     use_wO = wO_params["wind"]
+    vinfO = 1000.0
+    MpO = 0.0
+    betaO = 1
+    zeO = 1.0
+    rO = 0.0
     if use_wO:
         vinfO = wO_params.get("vinf", 1000.0)
         MpO   = (10 ** wO_params["logQ"] * vinfO

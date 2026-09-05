@@ -4,12 +4,13 @@ test_mcmc.py
 Prueba del módulo MCMC con datos sintéticos.
 """
 
-import numpy as np
 import matplotlib
+import numpy as np
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+
 import eclipwind as ew
-from eclipwind.utils import G, Msun, Rsun, pi
 
 # ── 1. Generar datos sintéticos ──────────────────────────────────────────────
 

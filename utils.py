@@ -16,10 +16,10 @@ Referencia: Antokhina (1988, 2013)
 """
 
 import numpy as np
-from scipy.optimize import newton
-from scipy.integrate import fixed_quad
-from scipy.spatial import ConvexHull
 from matplotlib.path import Path
+from scipy.integrate import fixed_quad
+from scipy.optimize import newton
+from scipy.spatial import ConvexHull, QhullError
 
 pi = np.pi
 cos = np.cos
@@ -318,7 +318,7 @@ def eclip(theta_A, irad, xA, yA, zA, xB_common, yB_common, zB_common):
         hull_verts = pts_B[hull.vertices]
         # Path cerrado (el último punto repite el primero)
         outline_B = Path(np.vstack([hull_verts, hull_verts[0]]))
-    except Exception:
+    except QhullError:
         return np.ones(len(xA), dtype=int)
 
     # Proyección de A sobre el mismo plano
@@ -587,6 +587,7 @@ def r2rA(r, theta, irad, comp):
         Posición(es) en el frame del viento [unidades de separación orbital].
         El eje z apunta hacia el observador.
     """
+    x = y = z = 0.0
     if comp == 1:
         x = 1 - r[0]
         y = -r[1]

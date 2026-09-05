@@ -10,9 +10,16 @@ import numpy as np
 from scipy.optimize import newton
 
 from .utils import (
-    pi, cos, sin, sqrt, sigmaB,
-    omg, omgcuad,
-    DomgDx, DomgDy, DomgDz,
+    DomgDx,
+    DomgDy,
+    DomgDz,
+    cos,
+    omg,
+    omgcuad,
+    pi,
+    sigmaB,
+    sin,
+    sqrt,
 )
 
 

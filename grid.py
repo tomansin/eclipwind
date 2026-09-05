@@ -4,16 +4,19 @@ grid.py
 Cálculo de grillas de chi² sobre el espacio de parámetros.
 """
 
-from itertools import product as iproduct
-import os
-import sys
 import json
+import os
+import pickle
+import signal
 import subprocess
+import sys
+import tempfile
 import time
+from itertools import product as iproduct
 from pathlib import Path
 
-import numpy as np
 import matplotlib.pyplot as plt
+import numpy as np
 
 from .binary import Binary
 from .lc import LC
@@ -324,6 +327,7 @@ def refine_grid(prev_result, n=25, shrink=0.5, outfile=None, n_report=10):
 
     new_grids = {}
     for i, name in enumerate(param_names):
+        unique_vals = np.unique(params_arr[:, i])
         if has_ranges:
             lo_prev  = prev["param_lo"][i]
             hi_prev  = prev["param_hi"][i]
@@ -331,7 +335,6 @@ def refine_grid(prev_result, n=25, shrink=0.5, outfile=None, n_report=10):
             R        = hi_prev - lo_prev
             step_old = R / (n_prev - 1)
         else:
-            unique_vals = np.unique(params_arr[:, i])
             R        = unique_vals[-1] - unique_vals[0]
             step_old = R / (len(unique_vals) - 1)
         new_range = shrink * R
@@ -422,7 +425,7 @@ def preview_grid(b_params, lc_params, param_grids, phases, obs_data,
             mag = -2.5 * np.log10(
                 LC(b, lc_params, phases=phases, w_params=wp, wO_params=wOp)
             )
-        except Exception:
+        except (ValueError, ZeroDivisionError, FloatingPointError, np.linalg.LinAlgError):
             continue
         ax.plot(phases, mag, color="C0", lw=0.8, alpha=0.3, zorder=2)
 
@@ -445,10 +448,10 @@ def preview_grid(b_params, lc_params, param_grids, phases, obs_data,
 # ── Generadores de scripts nohup ──────────────────────────────────────────────
 
 class _NumpyEncoder(json.JSONEncoder):
-    def default(self, obj):
-        if hasattr(obj, "item"):   # numpy scalar
-            return obj.item()
-        return super().default(obj)
+    def default(self, o):
+        if hasattr(o, "item"):   # numpy scalar
+            return o.item()
+        return super().default(o)
 
 
 def _write_compute_script(kwargs, script_path):
@@ -569,14 +572,13 @@ def run_script(script_path):
     script_path = Path(script_path).resolve()
     log_path    = script_path.with_suffix(".log")
 
-    log_f = open(log_path, "w")
-    proc  = subprocess.Popen(
-        [sys.executable, str(script_path)],
-        stdout=log_f,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-    log_f.close()
+    with open(log_path, "w") as log_f:
+        proc  = subprocess.Popen(
+            [sys.executable, str(script_path)],
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
     print(f"Lanzado PID {proc.pid}  →  log: {log_path}")
     return proc
 
@@ -600,12 +602,12 @@ def make_compute_script(b_params, lc_params, param_grids, phases, obs_data,
     subprocess.Popen or None
         El proceso si ``run=True``, None si ``run=False``.
     """
-    kwargs = dict(
-        b_params=b_params, lc_params=lc_params, param_grids=param_grids,
-        phases=phases, obs_data=obs_data,
-        w_params=w_params, wO_params=wO_params,
-        outfile=outfile, n_report=n_report,
-    )
+    kwargs = {
+        "b_params": b_params, "lc_params": lc_params, "param_grids": param_grids,
+        "phases": phases, "obs_data": obs_data,
+        "w_params": w_params, "wO_params": wO_params,
+        "outfile": outfile, "n_report": n_report,
+    }
     path = _write_compute_script(kwargs, script_path)
     log  = path.with_suffix(".log")
     print(f"Script generado: {path}")
@@ -637,11 +639,14 @@ def make_refine_script(prev_result, n=25, shrink=0.5, outfile="grid_refined.npz"
         El proceso si ``run=True``, None si ``run=False``.
     """
     if isinstance(prev_result, dict):
-        raise ValueError(
+        raise TypeError(
             "prev_result debe ser una ruta a un .npz, no un dict en memoria. "
             "Guardá primero con outfile='grid.npz'."
         )
-    kwargs = dict(prev_result=prev_result, n=n, shrink=shrink, outfile=outfile, n_report=n_report)
+    kwargs = {
+        "prev_result": prev_result, "n": n, "shrink": shrink,
+        "outfile": outfile, "n_report": n_report,
+    }
     path = _write_refine_script(kwargs, script_path)
     log  = path.with_suffix(".log")
     print(f"Script generado: {path}")

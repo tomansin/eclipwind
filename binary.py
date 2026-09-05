@@ -8,13 +8,16 @@ Referencia: Antokhina (1988)
 
 import numpy as np
 
-from .utils import (
-    pi,
-    B, Dsqrt, cosgamma,
-    tau, r2rA,
-    Rsun,
-)
 from .roche import Roche
+from .utils import (
+    B,
+    Dsqrt,
+    Rsun,
+    cosgamma,
+    pi,
+    r2rA,
+    tau,
+)
 
 
 class Binary:
@@ -162,6 +165,11 @@ class Binary:
         rWR  = self.roche2.Rp * self.a * Rsun
 
         use_wO = wO_params["wind"]
+        vinfO = 1000.0
+        MpO = 0.0
+        betaO = 1
+        zeO = 1.0
+        rO = 0.0
         if use_wO:
             vinfO = wO_params.get("vinf", 1000.0)
             MpO   = (10 ** wO_params["logQ"] * vinfO

@@ -7,21 +7,20 @@ Reemplaza el enfoque de grillas de chi² con un muestreo bayesiano
 de la distribución posterior de los parámetros.
 """
 
-import os
-import sys
 import json
+import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
-import numpy as np
-import matplotlib.pyplot as plt
 import emcee
+import matplotlib.pyplot as plt
+import numpy as np
 
 from .binary import Binary
 from .lc import LC
 from .utils import route_params
-
 
 # ── Funciones de log-probabilidad ────────────────────────────────────────────
 
@@ -101,7 +100,7 @@ def _log_posterior(
             w_params,
             wO_params,
         )
-    except Exception:
+    except (ValueError, ZeroDivisionError, FloatingPointError, np.linalg.LinAlgError):
         return -np.inf
     if not np.isfinite(logl):
         return -np.inf
@@ -146,7 +145,7 @@ def _get_flat_samples(result, burnin=None, thin=1, quiet=False):
                 print(
                     f"Burn-in automático: {burnin} pasos (3τ, τ_max={np.max(tau):.1f})"
                 )
-        except Exception:
+        except (ValueError, FloatingPointError, IndexError):
             burnin = max(1, int(0.2 * nsteps))
             if not quiet:
                 print(
@@ -474,19 +473,23 @@ def run_mcmc(
             pool.close()
 
     # Extraer cadenas completas (sin burn-in)
-    chain = sampler.get_chain()  # (nsteps, nwalkers, ndim)
-    log_prob = sampler.get_log_prob()  # (nsteps, nwalkers)
+    chain = np.asarray(sampler.get_chain())  # (nsteps, nwalkers, ndim)
+    log_prob = np.asarray(sampler.get_log_prob())  # (nsteps, nwalkers)
 
     # Estado final de los walkers (para reanudar)
     last_state = sampler.get_last_sample()
-    last_coords = last_state.coords
-    last_lp = last_state.log_prob
+    last_coords = np.asarray(last_state.coords)
+    last_lp = np.asarray(last_state.log_prob)
 
     # Concatenar con la corrida previa si se reanuda
     nsteps_total = nsteps
     if prev_result is not None:
-        chain = np.concatenate([prev_result["chain"], chain], axis=0)
-        log_prob = np.concatenate([prev_result["log_prob"], log_prob], axis=0)
+        prev_chain = prev_result.get("chain")
+        prev_log_prob = prev_result.get("log_prob")
+        if prev_chain is None or prev_log_prob is None:
+            raise ValueError("resultado previo sin cadenas")
+        chain = np.concatenate([prev_chain, chain], axis=0)
+        log_prob = np.concatenate([prev_log_prob, log_prob], axis=0)
         nsteps_total = prev_result["nsteps"] + nsteps
         print(
             f"Cadenas combinadas: {prev_result['nsteps']} + {nsteps} = {nsteps_total} pasos"
@@ -641,10 +644,10 @@ def best_fit(result, burnin=None):
     else:
         print(f"chi2_red = {chi2_red:.3f}  (ajuste aceptable)")
 
-    print(f"\nMejor modelo (mediana):")
+    print("\nMejor modelo (mediana):")
     for name, val in best.items():
         print(f"  {name} = {val:.4f}")
-    print(f"\nMejor modelo (MAP):")
+    print("\nMejor modelo (MAP):")
     for name, val in best_map.items():
         print(f"  {name} = {val:.4f}")
 
@@ -689,8 +692,6 @@ def uncertainties(result, fit=None, burnin=None):
 
     if fit is None:
         fit = best_fit(r, burnin=burnin)
-
-    best = fit["best"]
 
     errs = {}
     print("Incertezas (percentiles 16-50-84):")
@@ -843,9 +844,6 @@ def plot_corner(result, fit=None, burnin=None, savefig=None):
     if fit is None:
         fit = best_fit(r, burnin=burnin)
 
-    best = fit["best"]
-    truths = [best[name] for name in param_names]
-
     fig = corner.corner(
         flat,
         labels=param_names,
@@ -958,7 +956,7 @@ def plot_lc(result, fit=None, burnin=None, nsamples=200, savefig=None):
             b_s = Binary(bp_s)
             flux_s = LC(b_s, lc_params, phases=phases, w_params=wp_s, wO_params=wOp_s)
             mag_samples[k] = -2.5 * np.log10(flux_s)
-        except Exception:
+        except (ValueError, ZeroDivisionError, FloatingPointError, np.linalg.LinAlgError):
             mag_samples[k] = np.nan
 
     mag_lo = np.nanpercentile(mag_samples, 16, axis=0)
@@ -1119,10 +1117,11 @@ def plot_prior_predictive(
             mag = -2.5 * np.log10(flux)
             mag_samples.append(mag)
             ok += 1
-        except Exception:
+        except (ValueError, ZeroDivisionError, FloatingPointError, np.linalg.LinAlgError):
             fail += 1
             continue
 
+    mag_lo2 = mag_med2 = mag_hi2 = None
     if len(mag_samples) >= 2:
         mag_samples = np.array(mag_samples)
         mag_lo, mag_med, mag_hi = np.percentile(mag_samples, [16, 50, 84], axis=0)
@@ -1169,6 +1168,7 @@ def plot_prior_predictive(
     ax.set_title(f"Prior predictivo ({ok} modelos, {fail} fallidos)", fontsize=9)
 
     if ax2 is not None and len(mag_samples) >= 2:
+        assert mag_lo2 is not None and mag_med2 is not None and mag_hi2 is not None
         # Banda de incertidumbre del modelo (suave, centrada en 0): cuánto
         # puede desviarse el modelo de su mediana. Evaluada en la grilla
         # del modelo, no punto por punto.
@@ -1203,10 +1203,10 @@ def plot_prior_predictive(
 
 
 class _NumpyEncoder(json.JSONEncoder):
-    def default(self, obj):
-        if hasattr(obj, "item"):
-            return obj.item()
-        return super().default(obj)
+    def default(self, o):
+        if hasattr(o, "item"):
+            return o.item()
+        return super().default(o)
 
 
 def _write_mcmc_script(kwargs, script_path):
@@ -1317,14 +1317,13 @@ def run_script(script_path):
     script_path = Path(script_path).resolve()
     log_path = script_path.with_suffix(".log")
 
-    log_f = open(log_path, "w")
-    proc = subprocess.Popen(
-        [sys.executable, str(script_path)],
-        stdout=log_f,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-    log_f.close()
+    with open(log_path, "w") as log_f:
+        proc = subprocess.Popen(
+            [sys.executable, str(script_path)],
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
     print(f"Lanzado PID {proc.pid}  →  log: {log_path}")
     return proc
 
@@ -1368,23 +1367,23 @@ def make_mcmc_script(
     if outfile is None:
         outfile = "mcmc_result.npz"
 
-    kwargs = dict(
-        b_params=b_params,
-        lc_params=lc_params,
-        priors=priors,
-        phases=phases,
-        obs_data=obs_data,
-        w_params=w_params,
-        wO_params=wO_params,
-        bounds=bounds,
-        nwalkers=nwalkers,
-        nsteps=nsteps,
-        thin=thin,
-        nthreads=nthreads,
-        outfile=outfile,
-        resume=resume,
-        save_interval=save_interval,
-    )
+    kwargs = {
+        "b_params": b_params,
+        "lc_params": lc_params,
+        "priors": priors,
+        "phases": phases,
+        "obs_data": obs_data,
+        "w_params": w_params,
+        "wO_params": wO_params,
+        "bounds": bounds,
+        "nwalkers": nwalkers,
+        "nsteps": nsteps,
+        "thin": thin,
+        "nthreads": nthreads,
+        "outfile": outfile,
+        "resume": resume,
+        "save_interval": save_interval,
+    }
     path = _write_mcmc_script(kwargs, script_path)
     log = path.with_suffix(".log")
     print(f"Script generado: {path}")
