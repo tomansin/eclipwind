@@ -622,14 +622,12 @@ def best_fit(result, burnin=None):
     else:
         print(f"chi2_red = {chi2_red:.3f}  (ajuste aceptable)")
 
-    print("\nMejor modelo (formato corner):")
+    print("\nMejor modelo:")
     import corner
     for i, name in enumerate(param_names):
         q_lo, q_mid, q_hi = corner.quantile(flat[:, i], [0.16, 0.5, 0.84])
         q_m, q_p = q_mid - q_lo, q_hi - q_mid
-        nfmt = lambda v: f"{v:.4f}"
-        title = f"${{{nfmt(q_mid)}}}_{{-{nfmt(q_m)}}}^{{+{nfmt(q_p)}}}$"
-        print(f"  {name} = {title}")
+        print(f"  {name} = {q_mid:.4f}  -{q_m:.4f} / +{q_p:.4f}")
 
     return {
         "best": best,
