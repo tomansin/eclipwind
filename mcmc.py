@@ -705,6 +705,73 @@ def uncertainties(result, fit=None, burnin=None):
     return errs
 
 
+def diagnostics(result, fit=None, burnin=None):
+    """
+    Evalúa la convergencia y la bondad del ajuste del MCMC.
+
+    Calcula métricas por parámetro y un veredicto global de convergencia.
+
+    Parameters
+    ----------
+    result : dict or str
+        Salida de ``run_mcmc`` o ruta a un archivo ``.npz``.
+    fit : dict, optional
+        Salida de ``best_fit``. Si se provee, reutiliza las muestras
+        y el chi² reducido.
+    burnin : int or None
+        Pasos a descartar. Si None, se estima automáticamente.
+
+    Returns
+    -------
+    dict
+        ``param_names``, ``tau`` (por parámetro), ``ess`` (por parámetro),
+        ``tau_max``, ``ess_min``, ``ratio`` (nsteps/τ_max),
+        ``chi2_red``, ``converged`` (bool).
+    """
+    r = _load_result(result)
+    param_names = r["param_names"]
+    chain = r["chain"]
+    nsteps = chain.shape[0]
+
+    tau = _estimate_tau(chain)
+    ess = nsteps / tau
+    tau_max = float(np.max(tau))
+    ess_min = float(np.min(ess))
+    ratio = nsteps / tau_max
+
+    if fit is None:
+        fit = best_fit(r, burnin=burnin)
+    chi2_red = fit["chi2_red"]
+
+    converged = ratio > 50 and ess_min > 100
+
+    print("── Diagnóstico MCMC ───────────────────────────────")
+    for name, t, e in zip(param_names, tau, ess):
+        print(f"  {name:12s}  τ={t:6.2f}  ESS={e:7.0f}")
+    print(f"  τ_max    = {tau_max:.2f}")
+    print(f"  ESS_min  = {ess_min:.0f}")
+    print(f"  ratio    = nsteps/τ_max = {nsteps}/{tau_max:.1f} = {ratio:.1f}")
+    print(f"  chi2_red = {chi2_red:.3f}")
+    print(f"  converged= {converged}")
+    if not converged:
+        need = int(50 * tau_max)
+        print(f"  → no convergida: apuntá a ratio > 50 "
+              f"(sugerencia: nsteps ≥ {need})")
+    print("──────────────────────────────────────────────────")
+
+    return {
+        "param_names": param_names,
+        "tau": tau,
+        "ess": ess,
+        "tau_max": tau_max,
+        "ess_min": ess_min,
+        "nsteps": nsteps,
+        "ratio": ratio,
+        "chi2_red": chi2_red,
+        "converged": converged,
+    }
+
+
 # ── Gráficos ─────────────────────────────────────────────────────────────────
 
 
