@@ -159,30 +159,14 @@ def _get_flat_samples(result, burnin=None, thin=1, quiet=False):
 
 def _estimate_tau(chain):
     """
-    Estima el tiempo de autocorrelación a partir de la cadena cruda.
+    Estima el tiempo de autocorrelación integrado por parámetro.
 
-    Calcula τ por parámetro usando el estimador de emcee sobre
-    la serie temporal del promedio entre walkers.
+    Usa ``emcee.autocorr.integrated_time`` (método de Sokal con ventana
+    automática) sobre la cadena completa ``(nsteps, nwalkers, ndim)``.
+    Devuelve un array de τ por parámetro.
     """
-    # Promedio entre walkers: (nsteps, ndim)
-    mean_chain = chain.mean(axis=1)
-    ndim = mean_chain.shape[1]
-    tau = np.empty(ndim)
-    for i in range(ndim):
-        x = mean_chain[:, i]
-        n = len(x)
-        # Autocorrelación normalizada
-        f = np.fft.rfft(x - x.mean(), n=2 * n)
-        acf = np.fft.irfft(f * np.conj(f), n=2 * n)[:n].real
-        acf /= acf[0]
-        # Integral acumulada (ventana de autocorrelación)
-        tau_sum = 0.0
-        for k in range(1, n // 2):
-            tau_sum += acf[k]
-            if acf[k] < 0:
-                break
-        tau[i] = max(1.0, 2 * tau_sum)
-    return tau
+    tau = emcee.autocorr.integrated_time(chain, quiet=True)
+    return np.maximum(tau, 1.0)
 
 
 def _sample_priors(priors, nsamples=5000):
@@ -770,6 +754,90 @@ def diagnostics(result, fit=None, burnin=None):
         "chi2_red": chi2_red,
         "converged": converged,
     }
+
+
+def identify_bad_walkers(result, burnin=None, n_sigma=2.0):
+    """
+    Detecta walkers atascados (no convergentes) por su log-probabilidad.
+
+    Compara el ``log_prob`` medio post-burn-in de cada walker contra la
+    mediana del conjunto. Un walker atascado queda sistemáticamente en
+    una zona de baja probabilidad y se detecta como outlier.
+
+    Parameters
+    ----------
+    result : dict or str
+        Salida de ``run_mcmc`` o ruta a un archivo ``.npz``.
+    burnin : int or None
+        Pasos a descartar. Si None, se estima automáticamente.
+    n_sigma : float
+        Umbral en desviaciones estándar robustas (MAD) por debajo de la
+        mediana para marcar un walker como malo (default: 2.0).
+
+    Returns
+    -------
+    list of int
+        Índices de los walkers detectados como no convergentes.
+    """
+    r = _load_result(result)
+    log_prob = r["log_prob"]
+
+    _, _, burnin_used = _get_flat_samples(r, burnin, r.get("thin", 1), quiet=True)
+
+    means = log_prob[burnin_used:].mean(axis=0)      # (nwalkers,)
+    med = np.median(means)
+    mad = np.median(np.abs(means - med))
+    sigma = 1.4826 * mad if mad > 0 else means.std()
+
+    bad = np.where(means < med - n_sigma * sigma)[0]
+
+    if len(bad) > 0:
+        print(f"Walkers malos detectados: {list(bad)}")
+        for j in bad:
+            print(f"  walker {j}: log_prob medio = {means[j]:.2f} "
+                  f"(mediana = {med:.2f}, umbral = {med - n_sigma * sigma:.2f})")
+    else:
+        print("No se detectaron walkers malos.")
+
+    return list(bad)
+
+
+def drop_walkers(result, idx):
+    """
+    Devuelve una copia del resultado sin los walkers en ``idx``.
+
+    Filtra ``chain``, ``log_prob`` y el estado final (``last_sample_*``)
+    a lo largo del eje de walkers. Las funciones de análisis y gráficos
+    aceptan el dict resultante tal cual.
+
+    Parameters
+    ----------
+    result : dict or str
+        Salida de ``run_mcmc`` o ruta a un archivo ``.npz``.
+    idx : int or iterable of int
+        Índice(s) de walker(s) a descartar.
+
+    Returns
+    -------
+    dict
+        Copia del resultado con los walkers filtrados.
+    """
+    r = _load_result(result)
+    r = dict(r)
+
+    if isinstance(idx, (int, np.integer)):
+        idx = [idx]
+    keep = [j for j in range(r["chain"].shape[1]) if j not in set(idx)]
+
+    r["chain"] = r["chain"][:, keep, :]
+    r["log_prob"] = r["log_prob"][:, keep]
+    r["nwalkers"] = len(keep)
+    if "last_sample_coords" in r and r["last_sample_coords"] is not None:
+        r["last_sample_coords"] = r["last_sample_coords"][keep]
+    if "last_sample_log_prob" in r and r["last_sample_log_prob"] is not None:
+        r["last_sample_log_prob"] = r["last_sample_log_prob"][keep]
+
+    return r
 
 
 # ── Gráficos ─────────────────────────────────────────────────────────────────
