@@ -584,9 +584,8 @@ def best_fit(result, burnin=None):
     Returns
     -------
     dict
-        ``best`` (percentil 50), ``best_map`` (máximo posterior),
-        ``chi2_best``, ``chi2_red``, ``N_data``, ``N_params``,
-        ``burnin_used``.
+        ``best`` (percentil 50), ``chi2_best``, ``chi2_red``,
+        ``N_data``, ``N_params``, ``burnin_used``.
     """
     r = _load_result(result)
     param_names = r["param_names"]
@@ -603,11 +602,6 @@ def best_fit(result, burnin=None):
     # Percentil 50 (mediana)
     best_vals = np.median(flat, axis=0)
     best = dict(zip(param_names, best_vals))
-
-    # MAP (máxima probabilidad posterior)
-    idx_map = np.argmax(flat_lp)
-    best_map_vals = flat[idx_map]
-    best_map = dict(zip(param_names, best_map_vals))
 
     # Chi² del mejor modelo (mediana)
     bp, wp, wOp = route_params(
@@ -628,16 +622,17 @@ def best_fit(result, burnin=None):
     else:
         print(f"chi2_red = {chi2_red:.3f}  (ajuste aceptable)")
 
-    print("\nMejor modelo (mediana):")
-    for name, val in best.items():
-        print(f"  {name} = {val:.4f}")
-    print("\nMejor modelo (MAP):")
-    for name, val in best_map.items():
-        print(f"  {name} = {val:.4f}")
+    print("\nMejor modelo (formato corner):")
+    import corner
+    for i, name in enumerate(param_names):
+        q_lo, q_mid, q_hi = corner.quantile(flat[:, i], [0.16, 0.5, 0.84])
+        q_m, q_p = q_mid - q_lo, q_hi - q_mid
+        nfmt = lambda v: f"{v:.4f}"
+        title = f"${{{nfmt(q_mid)}}}_{{-{nfmt(q_m)}}}^{{+{nfmt(q_p)}}}$"
+        print(f"  {name} = {title}")
 
     return {
         "best": best,
-        "best_map": best_map,
         "chi2_best": chi2_best,
         "chi2_red": chi2_red,
         "N_data": N_data,
@@ -710,7 +705,8 @@ def diagnostics(result, fit=None, burnin=None):
     dict
         ``param_names``, ``tau`` (por parámetro), ``ess`` (por parámetro),
         ``tau_max``, ``ess_min``, ``ratio`` (nsteps/τ_max),
-        ``chi2_red``, ``converged`` (bool).
+        ``chi2_red``, ``converged`` (bool), ``acceptable`` (bool).
+        ``converged`` requiere ratio > 100; ``acceptable`` ratio > 50.
     """
     r = _load_result(result)
     param_names = r["param_names"]
@@ -727,7 +723,8 @@ def diagnostics(result, fit=None, burnin=None):
         fit = best_fit(r, burnin=burnin)
     chi2_red = fit["chi2_red"]
 
-    converged = ratio > 50 and ess_min > 100
+    converged = ratio > 100
+    acceptable = ratio > 50
 
     print("── Diagnóstico MCMC ───────────────────────────────")
     for name, t, e in zip(param_names, tau, ess):
@@ -736,11 +733,17 @@ def diagnostics(result, fit=None, burnin=None):
     print(f"  ESS_min  = {ess_min:.0f}")
     print(f"  ratio    = nsteps/τ_max = {nsteps}/{tau_max:.1f} = {ratio:.1f}")
     print(f"  chi2_red = {chi2_red:.3f}")
-    print(f"  converged= {converged}")
-    if not converged:
-        need = int(50 * tau_max)
-        print(f"  → no convergida: apuntá a ratio > 50 "
+    if converged:
+        print("  convergencia: BUENA (ratio > 100)")
+    elif acceptable:
+        print("  convergencia: ACEPTABLE (50 < ratio ≤ 100)")
+        need = int(100 * tau_max)
+        print(f"  → para convergencia buena: apuntá a ratio > 100 "
               f"(sugerencia: nsteps ≥ {need})")
+    else:
+        print("  convergencia: NO CONVERGIDA (ratio ≤ 50)")
+        need = int(50 * tau_max)
+        print(f"  → apuntá a ratio > 50 (sugerencia: nsteps ≥ {need})")
     print("──────────────────────────────────────────────────")
 
     return {
@@ -753,6 +756,7 @@ def diagnostics(result, fit=None, burnin=None):
         "ratio": ratio,
         "chi2_red": chi2_red,
         "converged": converged,
+        "acceptable": acceptable,
     }
 
 
