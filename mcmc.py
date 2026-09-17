@@ -28,7 +28,7 @@ from .utils import route_params
 def _log_prior(theta, param_names, priors, bounds):
     """Log-prior gaussiano con bounds opcionales."""
     for i, name in enumerate(param_names):
-        lo, hi = bounds.get(name, (-np.inf, np.inf))
+        lo, hi = _get_bound(bounds, name)
         if theta[i] < lo or theta[i] > hi:
             return -np.inf
     logp = 0.0
@@ -36,6 +36,47 @@ def _log_prior(theta, param_names, priors, bounds):
         mu, sigma = priors[name]
         logp += -0.5 * ((theta[i] - mu) / sigma) ** 2
     return logp
+
+
+def _strip_jitter(param_names, theta=None):
+    """
+    Quita el parámetro ``"jitter"`` de ``param_names`` (y de ``theta``).
+
+    ``jitter`` no es un parámetro físico del modelo (``Binary``/``LC``),
+    solo se usa en el likelihood. Filtrarlo evita pasarlo a
+    ``route_params`` y ``Binary`` por descuido.
+
+    Parameters
+    ----------
+    param_names : list of str
+    theta : array_like, optional
+        Vector de valores en el mismo orden que ``param_names``.
+
+    Returns
+    -------
+    (names_clean, theta_clean)
+        Copias sin ``"jitter"``. Si ``theta is None``, devuelve
+        ``(names_clean, None)``.
+    """
+    if "jitter" not in param_names:
+        return param_names, theta
+    mask = np.array([n != "jitter" for n in param_names])
+    names_clean = [n for n in param_names if n != "jitter"]
+    theta_clean = theta[mask] if theta is not None else None
+    return names_clean, theta_clean
+
+
+def _get_bound(bounds, name):
+    """
+    Devuelve ``(lo, hi)`` normalizado para ``name`` en ``bounds``.
+
+    Acepta ``None`` en cualquiera de los extremos y lo convierte en
+    ``±inf``. Si ``name`` no está en ``bounds``, devuelve ``(-inf, inf)``.
+    """
+    lo, hi = bounds.get(name, (None, None))
+    lo = -np.inf if lo is None else lo
+    hi = np.inf if hi is None else hi
+    return lo, hi
 
 
 def _log_likelihood(
@@ -50,14 +91,19 @@ def _log_likelihood(
     w_params,
     wO_params,
 ):
-    """Log-likelihood basado en chi² con jitter aditivo opcional."""
+    """Log-likelihood gaussiano con jitter aditivo opcional.
+
+Incluye el término de normalización ``-Σ ln(σ_total)`` que es esencial
+cuando ``jitter`` es un parámetro libre: sin él, la verosimilitud es
+monótonamente creciente en ``jitter`` y el posterior queda dominado
+por el prior. Se omite la constante ``-0.5·N·ln(2π)`` porque no depende
+de parámetros.
+"""
     jitter = 0.0
     if "jitter" in param_names:
         jitter = theta[param_names.index("jitter")]
 
-    mask = [n != "jitter" for n in param_names]
-    theta_clean = theta[mask]
-    names_clean = [n for n in param_names if n != "jitter"]
+    names_clean, theta_clean = _strip_jitter(param_names, theta)
 
     bp, wp, wOp = route_params(names_clean, theta_clean, b_params, w_params, wO_params)
     b = Binary(bp)
@@ -66,7 +112,8 @@ def _log_likelihood(
     model_interp = np.interp(obs_phase, phases, model_mag)
     sigma_total = np.sqrt(obs_mag_err**2 + jitter**2)
     chi2 = np.sum(((obs_mag - model_interp) / sigma_total) ** 2)
-    return -0.5 * chi2
+    log_norm = np.sum(np.log(sigma_total))
+    return -0.5 * chi2 - log_norm
 
 
 def _log_posterior(
@@ -384,7 +431,7 @@ def run_mcmc(
         p0 = np.empty((nwalkers, ndim))
         for i, name in enumerate(param_names):
             mu, sigma = priors[name]
-            lo, hi = bounds.get(name, (-np.inf, np.inf))
+            lo, hi = _get_bound(bounds, name)
             for j in range(nwalkers):
                 while True:
                     val = mu + sigma * 0.1 * np.random.randn()
@@ -610,7 +657,10 @@ def best_fit(result, burnin=None, sigma=1.0):
     -------
     dict
         ``best`` (percentil 50), ``chi2_best``, ``chi2_red``,
+        ``chi2_best_raw``, ``chi2_red_raw``,
         ``N_data``, ``N_params``, ``burnin_used``.
+        ``chi2_red`` usa el jitter de la mediana (error efectivo);
+        ``chi2_red_raw`` usa solo ``mag_err``.
     """
     r = _load_result(result)
     param_names = r["param_names"]
@@ -629,23 +679,34 @@ def best_fit(result, burnin=None, sigma=1.0):
     best = dict(zip(param_names, best_vals))
 
     # Chi² del mejor modelo (mediana)
+    names_clean, best_clean = _strip_jitter(param_names, best_vals)
     bp, wp, wOp = route_params(
-        param_names, best_vals, r["b_params"], r["w_params"], r["wO_params"]
+        names_clean, best_clean, r["b_params"], r["w_params"], r["wO_params"]
     )
     b = Binary(bp)
     model_flux = LC(b, r["lc_params"], phases=r["phases"], w_params=wp, wO_params=wOp)
     model_mag = -2.5 * np.log10(model_flux)
     model_interp = np.interp(r["phase"], r["phases"], model_mag)
-    chi2_best = np.sum(((r["mag"] - model_interp) / r["mag_err"]) ** 2)
+    jitter_med = float(best.get("jitter", 0.0))
+    sigma_eff = np.sqrt(r["mag_err"] ** 2 + jitter_med ** 2)
+    chi2_best = np.sum(((r["mag"] - model_interp) / sigma_eff) ** 2)
+    chi2_best_raw = np.sum(((r["mag"] - model_interp) / r["mag_err"]) ** 2)
     chi2_red = chi2_best / (N_data - N_params)
+    chi2_red_raw = chi2_best_raw / (N_data - N_params)
 
     if chi2_red > 1.5:
         print(f"WARNING: chi2_red = {chi2_red:.2f} >> 1")
-        print(f"  Factor de inflación: sqrt({chi2_red:.2f}) = {np.sqrt(chi2_red):.2f}")
+        if "jitter" in best:
+            print(f"  el modelo no ajusta ni inflando errores (jitter={jitter_med:.4f})")
+        else:
+            print(f"  Factor de inflación: sqrt({chi2_red:.2f}) = {np.sqrt(chi2_red):.2f}")
     elif chi2_red < 0.5:
         print(f"WARNING: chi2_red = {chi2_red:.2f} << 1")
     else:
         print(f"chi2_red = {chi2_red:.3f}  (ajuste aceptable)")
+
+    if "jitter" in best:
+        print(f"  jitter = {jitter_med:.4f}  →  chi2_red_raw (sin jitter) = {chi2_red_raw:.2f}")
 
     print("\nMejor modelo:")
     import corner
@@ -659,6 +720,8 @@ def best_fit(result, burnin=None, sigma=1.0):
         "best": best,
         "chi2_best": chi2_best,
         "chi2_red": chi2_red,
+        "chi2_best_raw": chi2_best_raw,
+        "chi2_red_raw": chi2_red_raw,
         "N_data": N_data,
         "N_params": N_params,
         "burnin_used": burnin_used,
@@ -1112,7 +1175,8 @@ def plot_lc(result, fit=None, burnin=None, nsamples=200, savefig=None, sigma=1.0
 
     # Mejor modelo (mediana)
     best_vals = [best[name] for name in param_names]
-    bp, wp, wOp = route_params(param_names, best_vals, b_params, w_params, wO_params)
+    names_clean, best_clean = _strip_jitter(param_names, np.asarray(best_vals))
+    bp, wp, wOp = route_params(names_clean, best_clean, b_params, w_params, wO_params)
     b = Binary(bp)
     best_flux = LC(b, lc_params, phases=phases, w_params=wp, wO_params=wOp)
     best_mag = -2.5 * np.log10(best_flux)
@@ -1121,11 +1185,12 @@ def plot_lc(result, fit=None, burnin=None, nsamples=200, savefig=None, sigma=1.0
     idx_samples = np.random.choice(
         len(flat), size=min(nsamples, len(flat)), replace=False
     )
+    jitter_mask = [i for i, n in enumerate(param_names) if n != "jitter"]
     mag_samples = np.empty((len(idx_samples), len(phases)))
     for k, idx in enumerate(idx_samples):
         try:
             bp_s, wp_s, wOp_s = route_params(
-                param_names, flat[idx], b_params, w_params, wO_params
+                names_clean, flat[idx][jitter_mask], b_params, w_params, wO_params
             )
             b_s = Binary(bp_s)
             flux_s = LC(b_s, lc_params, phases=phases, w_params=wp_s, wO_params=wOp_s)
@@ -1202,7 +1267,6 @@ def plot_prior_predictive(
     nsamples=200,
     ax=None,
     savefig=None,
-    sigma=1.0,
 ):
     """
     Grafica el prior predictivo: banda sombreada de modelos sampleados
@@ -1235,8 +1299,6 @@ def plot_prior_predictive(
         Eje donde graficar. Si None, se crea uno nuevo.
     savefig : str, optional
         Si se provee, guarda la figura con ese nombre.
-    sigma : float
-        Nivel de confianza de la banda (default: 1.0).
     """
     if bounds is None:
         bounds = {}
@@ -1276,9 +1338,9 @@ def plot_prior_predictive(
         theta = np.empty(len(param_names))
         skip = False
         for i, name in enumerate(param_names):
-            mu, sigma = priors[name]
-            val = np.random.normal(mu, sigma)
-            lo, hi = bounds.get(name, (-np.inf, np.inf))
+            mu_p, sig_p = priors[name]
+            val = np.random.normal(mu_p, sig_p)
+            lo, hi = _get_bound(bounds, name)
             if val < lo or val > hi:
                 skip = True
                 break
@@ -1287,8 +1349,9 @@ def plot_prior_predictive(
             continue
 
         try:
+            names_clean, theta_clean = _strip_jitter(param_names, theta)
             bp, wp, wOp = route_params(
-                param_names, theta, b_params, w_params, wO_params
+                names_clean, theta_clean, b_params, w_params, wO_params
             )
             b = Binary(bp)
             flux = LC(b, lc_params, phases=phases, w_params=wp, wO_params=wOp)
@@ -1302,8 +1365,7 @@ def plot_prior_predictive(
     mag_lo2 = mag_med2 = mag_hi2 = None
     if len(mag_samples) >= 2:
         mag_samples = np.array(mag_samples)
-        lo, hi = _sigma_percentiles(sigma)
-        mag_lo, mag_med, mag_hi = np.percentile(mag_samples, [lo, 50, hi], axis=0)
+        mag_lo, mag_med, mag_hi = np.percentile(mag_samples, [16, 50, 84], axis=0)
         mag_lo2 = np.concatenate([mag_lo, mag_lo])
         mag_med2 = np.concatenate([mag_med, mag_med])
         mag_hi2 = np.concatenate([mag_hi, mag_hi])
