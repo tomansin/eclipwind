@@ -193,6 +193,29 @@ def _sample_priors(priors, nsamples=5000):
     return samples
 
 
+def _sigma_percentiles(sigma):
+    """
+    Convierte un nivel de confianza ``nσ`` a percentiles (lo, hi) en %.
+
+    Asume una distribución gaussiana: nσ ↔ percentiles
+    ``50 ∓ 50·erf(n/√2)``. Ej: 1σ → (15.87, 84.13), 2σ → (2.28, 97.72).
+
+    Parameters
+    ----------
+    sigma : float
+        Nivel en desviaciones estándar (default típico: 1.0).
+
+    Returns
+    -------
+    tuple of float
+        ``(lo, hi)`` en porcentaje (0-100).
+    """
+    from scipy.special import erf
+
+    p = 50.0 * (1.0 + erf(sigma / np.sqrt(2.0)))
+    return 100.0 - p, p
+
+
 def _save_intermediate(
     sampler,
     prev_result,
@@ -570,7 +593,7 @@ def _load_result(result):
     return result
 
 
-def best_fit(result, burnin=None):
+def best_fit(result, burnin=None, sigma=1.0):
     """
     Encuentra el mejor modelo a partir de las cadenas MCMC.
 
@@ -580,6 +603,8 @@ def best_fit(result, burnin=None):
         Salida de ``run_mcmc`` o ruta a un archivo ``.npz``.
     burnin : int or None
         Pasos a descartar. Si None, se estima automáticamente.
+    sigma : float
+        Nivel de confianza de las incertezas impresas (default: 1.0).
 
     Returns
     -------
@@ -624,8 +649,9 @@ def best_fit(result, burnin=None):
 
     print("\nMejor modelo:")
     import corner
+    lo, hi = _sigma_percentiles(sigma)
     for i, name in enumerate(param_names):
-        q_lo, q_mid, q_hi = corner.quantile(flat[:, i], [0.16, 0.5, 0.84])
+        q_lo, q_mid, q_hi = corner.quantile(flat[:, i], [lo / 100, 0.5, hi / 100])
         q_m, q_p = q_mid - q_lo, q_hi - q_mid
         print(f"  {name} = {q_mid:.4f}  -{q_m:.4f} / +{q_p:.4f}")
 
@@ -641,7 +667,7 @@ def best_fit(result, burnin=None):
     }
 
 
-def uncertainties(result, fit=None, burnin=None):
+def uncertainties(result, fit=None, burnin=None, sigma=1.0):
     """
     Calcula incertezas a partir de las cadenas MCMC.
 
@@ -653,6 +679,8 @@ def uncertainties(result, fit=None, burnin=None):
         Salida de ``best_fit``. Si se provee, reutiliza las muestras.
     burnin : int or None
         Pasos a descartar. Si None, se estima automáticamente.
+    sigma : float
+        Nivel de confianza de las incertezas (default: 1.0).
 
     Returns
     -------
@@ -668,14 +696,15 @@ def uncertainties(result, fit=None, burnin=None):
         flat, _, _ = _get_flat_samples(r, burnin, r.get("thin", 1), quiet=True)
 
     if fit is None:
-        fit = best_fit(r, burnin=burnin)
+        fit = best_fit(r, burnin=burnin, sigma=sigma)
 
+    lo, hi = _sigma_percentiles(sigma)
     errs = {}
-    print("Incertezas (percentiles 16-50-84):")
+    print(f"Incertezas ({sigma:.0f}σ, percentiles {lo:.1f}-50-{hi:.1f}):")
     for i, name in enumerate(param_names):
-        p16, p50, p84 = np.percentile(flat[:, i], [16, 50, 84])
-        err_lo = p50 - p16
-        err_hi = p84 - p50
+        p_lo, p50, p_hi = np.percentile(flat[:, i], [lo, 50, hi])
+        err_lo = p50 - p_lo
+        err_hi = p_hi - p50
         errs[name] = (p50, err_lo, err_hi)
         print(f"  {name} = {p50:.4f}  -{err_lo:.4f} / +{err_hi:.4f}")
 
@@ -951,7 +980,7 @@ def plot_lnprob(result, burnin=None, lnprob_cutoff=None, savefig=None):
     plt.show()
 
 
-def plot_corner(result, fit=None, burnin=None, savefig=None):
+def plot_corner(result, fit=None, burnin=None, savefig=None, sigma=1.0):
     """
     Grafica el corner plot (distribuciones marginales y correlaciones).
 
@@ -967,6 +996,8 @@ def plot_corner(result, fit=None, burnin=None, savefig=None):
         Pasos a descartar. Si None, se estima automáticamente.
     savefig : str, optional
         Si se provee, guarda la figura con ese nombre.
+    sigma : float
+        Nivel de confianza de las líneas del posterior (default: 1.0).
     """
     import corner
 
@@ -979,12 +1010,13 @@ def plot_corner(result, fit=None, burnin=None, savefig=None):
         flat, _, _ = _get_flat_samples(r, burnin, r.get("thin", 1), quiet=True)
 
     if fit is None:
-        fit = best_fit(r, burnin=burnin)
+        fit = best_fit(r, burnin=burnin, sigma=sigma)
 
+    lo, hi = _sigma_percentiles(sigma)
     fig = corner.corner(
         flat,
         labels=param_names,
-        quantiles=[0.16, 0.5, 0.84],
+        quantiles=[lo / 100, 0.5, hi / 100],
         show_titles=True,
         title_kwargs={"fontsize": 9},
     )
@@ -993,7 +1025,7 @@ def plot_corner(result, fit=None, burnin=None, savefig=None):
     plt.show()
 
 
-def plot_priors(priors, nsamples=5000, savefig=None):
+def plot_priors(priors, nsamples=5000, savefig=None, sigma=1.0):
     """
     Grafica las distribuciones de los priors como corner plot.
 
@@ -1007,16 +1039,19 @@ def plot_priors(priors, nsamples=5000, savefig=None):
         Cantidad de muestras para aproximar las distribuciones (default: 5000).
     savefig : str, optional
         Si se provee, guarda la figura con ese nombre.
+    sigma : float
+        Nivel de confianza de las líneas del posterior (default: 1.0).
     """
     import corner
 
     param_names = list(priors.keys())
     samples = _sample_priors(priors, nsamples)
 
+    lo, hi = _sigma_percentiles(sigma)
     fig = corner.corner(
         samples,
         labels=param_names,
-        quantiles=[0.16, 0.5, 0.84],
+        quantiles=[lo / 100, 0.5, hi / 100],
         show_titles=True,
         title_kwargs={"fontsize": 9},
     )
@@ -1025,7 +1060,7 @@ def plot_priors(priors, nsamples=5000, savefig=None):
     plt.show()
 
 
-def plot_lc(result, fit=None, burnin=None, nsamples=200, savefig=None):
+def plot_lc(result, fit=None, burnin=None, nsamples=200, savefig=None, sigma=1.0):
     """
     Grafica la curva del mejor modelo con banda de incertezas.
 
@@ -1041,6 +1076,8 @@ def plot_lc(result, fit=None, burnin=None, nsamples=200, savefig=None):
         Modelos del posterior para la banda de incertezas (default: 200).
     savefig : str, optional
         Si se provee, guarda la figura con ese nombre.
+    sigma : float
+        Nivel de confianza de la banda de incertezas (default: 1.0).
     """
     r = _load_result(result)
 
@@ -1050,7 +1087,7 @@ def plot_lc(result, fit=None, burnin=None, nsamples=200, savefig=None):
         flat, _, _ = _get_flat_samples(r, burnin, r.get("thin", 1), quiet=True)
 
     if fit is None:
-        fit = best_fit(r, burnin=burnin)
+        fit = best_fit(r, burnin=burnin, sigma=sigma)
 
     phases = r["phases"]
     phases2 = np.concatenate([phases, phases + 1])
@@ -1096,8 +1133,9 @@ def plot_lc(result, fit=None, burnin=None, nsamples=200, savefig=None):
         except (ValueError, ZeroDivisionError, FloatingPointError, np.linalg.LinAlgError):
             mag_samples[k] = np.nan
 
-    mag_lo = np.nanpercentile(mag_samples, 16, axis=0)
-    mag_hi = np.nanpercentile(mag_samples, 84, axis=0)
+    lo, hi = _sigma_percentiles(sigma)
+    mag_lo = np.nanpercentile(mag_samples, lo, axis=0)
+    mag_hi = np.nanpercentile(mag_samples, hi, axis=0)
 
     # Replicar para -0.5 a 1.5
     best_mag2 = np.concatenate([best_mag, best_mag])
@@ -1164,6 +1202,7 @@ def plot_prior_predictive(
     nsamples=200,
     ax=None,
     savefig=None,
+    sigma=1.0,
 ):
     """
     Grafica el prior predictivo: banda sombreada de modelos sampleados
@@ -1196,6 +1235,8 @@ def plot_prior_predictive(
         Eje donde graficar. Si None, se crea uno nuevo.
     savefig : str, optional
         Si se provee, guarda la figura con ese nombre.
+    sigma : float
+        Nivel de confianza de la banda (default: 1.0).
     """
     if bounds is None:
         bounds = {}
@@ -1261,7 +1302,8 @@ def plot_prior_predictive(
     mag_lo2 = mag_med2 = mag_hi2 = None
     if len(mag_samples) >= 2:
         mag_samples = np.array(mag_samples)
-        mag_lo, mag_med, mag_hi = np.percentile(mag_samples, [16, 50, 84], axis=0)
+        lo, hi = _sigma_percentiles(sigma)
+        mag_lo, mag_med, mag_hi = np.percentile(mag_samples, [lo, 50, hi], axis=0)
         mag_lo2 = np.concatenate([mag_lo, mag_lo])
         mag_med2 = np.concatenate([mag_med, mag_med])
         mag_hi2 = np.concatenate([mag_hi, mag_hi])
