@@ -4,3 +4,5 @@ __pycache__/
 *.ipynb
 *.npz
 .ipynb_checkpoints/
+fit.py
+grid.py
