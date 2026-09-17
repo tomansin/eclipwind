@@ -16,11 +16,14 @@ Basado en Antokhina (1988, 2013).
   - Viento WR (secundaria) con perfil β
   - Viento O (primaria)
   - Scattering Thomson
-- Métodos de ajuste:
-  - **Grillas de χ²** (`grid.py`): exploración sistemática del espacio de parámetros
-  - **MCMC bayesiano** (`mcmc.py`): muestreo de la distribución posterior con emcee
+- Ajuste por **MCMC bayesiano** (`mcmc.py`): muestreo de la distribución posterior con `emcee`
+  - Jitter aditivo para modelar el ruido intrínseco de los datos
+  - Reanudación de corridas y guardado intermedio
+  - Diagnóstico de convergencia (τ, ESS)
+  - Detección y descarte de walkers no convergentes
+  - Nivel de confianza (σ) configurable en análisis y gráficos
 - Generación de scripts para ejecución en background (nohup)
-- Visualización: corner plots, cadenas MCMC, curvas de luz, prior predictivo
+- Visualización: corner plots, cadenas MCMC, log-probabilidad, curvas de luz y prior predictivo
 
 ## Instalación
 
@@ -64,7 +67,7 @@ flux = ew.LC(binary, lc_params, phases=phases)
 ```python
 import eclipwind.mcmc as mcmc
 
-# Definir priors
+# Definir priors gaussianos {nombre: (media, sigma)}
 priors = {
     'mu2': (0.4, 0.05),
     'incl': (80.0, 5.0),
@@ -76,13 +79,76 @@ result = mcmc.run_mcmc(
     b_params, lc_params, priors, phases, obs_data,
     nwalkers=32, nsteps=5000,
     save_interval=500,
-    outfile="mcmc_result.npz"
+    outfile="mcmc_result.npz",
 )
 
-# Visualizar resultados
-mcmc.plot_corner(result)
-mcmc.plot_lc(result)
+# Analizar resultados
+mcmc.best_fit(result)
+mcmc.diagnostics(result)
+mcmc.plot_corner(result, sigma=2.0)
+mcmc.plot_lc(result, savefig="lc.png")
 ```
+
+### Reanudar una corrida
+
+`nsteps` son los pasos **nuevos** a agregar; las cadenas se concatenan.
+
+```python
+result = mcmc.run_mcmc(
+    b_params, lc_params, priors, phases, obs_data,
+    nwalkers=32, nsteps=2500,   # pasos nuevos
+    resume="mcmc_result.npz",   # outfile se infiere
+)
+```
+
+### Ejecución en background
+
+```python
+mcmc.make_mcmc_script(
+    b_params, lc_params, priors, phases, obs_data,
+    nwalkers=32, nsteps=5000, nthreads=8,
+    save_interval=500,
+    outfile="mcmc_result.npz",
+    script_path="run_mcmc.py",
+)
+```
+
+```bash
+nohup python run_mcmc.py > run_mcmc.log 2>&1 &
+```
+
+## API del módulo `mcmc`
+
+### Ejecución
+
+| Función | Descripción |
+|---------|-------------|
+| `run_mcmc(...)` | Ejecuta el muestreo MCMC (soporta `resume`, `save_interval`, paralelización) |
+| `make_mcmc_script(...)` | Genera un script autónomo para lanzar con nohup |
+| `run_script(path)` | Lanza un script generado como proceso desconectado |
+
+### Análisis
+
+| Función | Descripción |
+|---------|-------------|
+| `best_fit(result, burnin, sigma)` | Mejor modelo (mediana) con incertezas e impresión del ajuste |
+| `uncertainties(result, fit, burnin, sigma)` | Incertezas por percentiles para cada parámetro |
+| `diagnostics(result, fit, burnin)` | Convergencia (τ, ESS, ratio) y bondad del ajuste |
+| `identify_bad_walkers(result, burnin, n_sigma)` | Detecta walkers atascados por su log-probabilidad |
+| `drop_walkers(result, idx)` | Devuelve el resultado sin los walkers indicados |
+
+### Visualización
+
+| Función | Descripción |
+|---------|-------------|
+| `plot_chains(result, burnin, savefig)` | Trace plots por parámetro |
+| `plot_lnprob(result, burnin, lnprob_cutoff, savefig)` | Log-probabilidad por walker |
+| `plot_corner(result, fit, burnin, savefig, sigma)` | Corner plot del posterior |
+| `plot_priors(priors, nsamples, savefig, sigma)` | Corner plot de los priors |
+| `plot_lc(result, fit, burnin, nsamples, savefig, sigma)` | Curva de luz con banda de incertezas y residuos |
+| `plot_prior_predictive(...)` | Prior predictivo sobre los datos |
+
+Todas las funciones de análisis y gráficos aceptan un `dict` de resultado o la ruta a un `.npz`. Las funciones de gráficos aceptan `savefig="archivo.png"` para guardar y `sigma` para el nivel de confianza.
 
 ## Módulos
 
@@ -90,9 +156,8 @@ mcmc.plot_lc(result)
 |--------|-------------|
 | `binary.py` | Sistema binario con lóbulos de Roche |
 | `lc.py` | Cálculo de curvas de luz |
+| `roche.py` | Superficies de Roche |
 | `utils.py` | Funciones auxiliares (Kepler, potencial de Roche, vientos) |
-| `grid.py` | Grillas de χ² |
-| `fit.py` | Ajuste de gaussianas a perfiles de χ² |
 | `mcmc.py` | MCMC bayesiano con emcee |
 
 ## Dependencias
