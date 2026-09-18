@@ -338,6 +338,7 @@ def run_mcmc(
     outfile=None,
     resume=None,
     save_interval=None,
+    moves=None,
 ):
     """
     Ejecuta un ajuste MCMC de la curva de luz de un sistema binario.
@@ -386,6 +387,10 @@ def run_mcmc(
         Si está definido, guarda el estado intermedio cada ``save_interval``
         pasos en ``outfile``. Permite monitorear el progreso y recuperar
         la corrida si se interrumpe. Default: None (sin guardado intermedio).
+    moves : list, optional
+        Lista de objetos ``emcee.moves.Move`` (o lista de ``(move, weight)``).
+        Si es None, se usa un ``MoveSuite`` de ``DEMove`` + ``StretchMove``,
+        que maneja mejor degeneraciones fuertes entre parámetros.
 
     Returns
     -------
@@ -462,8 +467,13 @@ def run_mcmc(
         pool = Pool(nthreads)
 
     try:
+        if moves is None:
+            moves = [
+                emcee.moves.DEMove(sigma=1e-5),
+                emcee.moves.StretchMove(),
+            ]
         sampler = emcee.EnsembleSampler(
-            nwalkers, ndim, _log_posterior, args=args, pool=pool
+            nwalkers, ndim, _log_posterior, args=args, pool=pool, moves=moves
         )
 
         t0 = time.perf_counter()
