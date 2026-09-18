@@ -93,12 +93,12 @@ def _log_likelihood(
 ):
     """Log-likelihood gaussiano con jitter aditivo opcional.
 
-Incluye el término de normalización ``-Σ ln(σ_total)`` que es esencial
-cuando ``jitter`` es un parámetro libre: sin él, la verosimilitud es
-monótonamente creciente en ``jitter`` y el posterior queda dominado
-por el prior. Se omite la constante ``-0.5·N·ln(2π)`` porque no depende
-de parámetros.
-"""
+    Incluye el término de normalización ``-Σ ln(σ_total)`` que es esencial
+    cuando ``jitter`` es un parámetro libre: sin él, la verosimilitud es
+    monótonamente creciente en ``jitter`` y el posterior queda dominado
+    por el prior. Se omite la constante ``-0.5·N·ln(2π)`` porque no depende
+    de parámetros.
+    """
     jitter = 0.0
     if "jitter" in param_names:
         jitter = theta[param_names.index("jitter")]
@@ -698,7 +698,7 @@ def best_fit(result, burnin=None, sigma=1.0):
     model_mag = -2.5 * np.log10(model_flux)
     model_interp = np.interp(r["phase"], r["phases"], model_mag)
     jitter_med = float(best.get("jitter", 0.0))
-    sigma_eff = np.sqrt(r["mag_err"] ** 2 + jitter_med ** 2)
+    sigma_eff = np.sqrt(r["mag_err"] ** 2 + jitter_med**2)
     chi2_best = np.sum(((r["mag"] - model_interp) / sigma_eff) ** 2)
     chi2_best_raw = np.sum(((r["mag"] - model_interp) / r["mag_err"]) ** 2)
     chi2_red = chi2_best / (N_data - N_params)
@@ -707,19 +707,26 @@ def best_fit(result, burnin=None, sigma=1.0):
     if chi2_red > 1.5:
         print(f"WARNING: chi2_red = {chi2_red:.2f} >> 1")
         if "jitter" in best:
-            print(f"  el modelo no ajusta ni inflando errores (jitter={jitter_med:.4f})")
+            print(
+                f"  el modelo no ajusta ni inflando errores (jitter={jitter_med:.4f})"
+            )
         else:
-            print(f"  Factor de inflación: sqrt({chi2_red:.2f}) = {np.sqrt(chi2_red):.2f}")
+            print(
+                f"  Factor de inflación: sqrt({chi2_red:.2f}) = {np.sqrt(chi2_red):.2f}"
+            )
     elif chi2_red < 0.5:
         print(f"WARNING: chi2_red = {chi2_red:.2f} << 1")
     else:
         print(f"chi2_red = {chi2_red:.3f}  (ajuste aceptable)")
 
     if "jitter" in best:
-        print(f"  jitter = {jitter_med:.4f}  →  chi2_red_raw (sin jitter) = {chi2_red_raw:.2f}")
+        print(
+            f"  jitter = {jitter_med:.4f}  →  chi2_red_raw (sin jitter) = {chi2_red_raw:.2f}"
+        )
 
     print("\nMejor modelo:")
     import corner
+
     lo, hi = _sigma_percentiles(sigma)
     for i, name in enumerate(param_names):
         q_lo, q_mid, q_hi = corner.quantile(flat[:, i], [lo / 100, 0.5, hi / 100])
@@ -838,8 +845,10 @@ def diagnostics(result, fit=None, burnin=None):
     elif acceptable:
         print("  convergencia: ACEPTABLE (50 < ratio ≤ 100)")
         need = int(100 * tau_max)
-        print(f"  → para convergencia buena: apuntá a ratio > 100 "
-              f"(sugerencia: nsteps ≥ {need})")
+        print(
+            f"  → para convergencia buena: apuntá a ratio > 100 "
+            f"(sugerencia: nsteps ≥ {need})"
+        )
     else:
         print("  convergencia: NO CONVERGIDA (ratio ≤ 50)")
         need = int(50 * tau_max)
@@ -888,7 +897,7 @@ def identify_bad_walkers(result, burnin=None, n_sigma=2.0):
 
     _, _, burnin_used = _get_flat_samples(r, burnin, r.get("thin", 1), quiet=True)
 
-    means = log_prob[burnin_used:].mean(axis=0)      # (nwalkers,)
+    means = log_prob[burnin_used:].mean(axis=0)  # (nwalkers,)
     med = np.median(means)
     mad = np.median(np.abs(means - med))
     sigma = 1.4826 * mad if mad > 0 else means.std()
@@ -898,8 +907,10 @@ def identify_bad_walkers(result, burnin=None, n_sigma=2.0):
     if len(bad) > 0:
         print(f"Walkers malos detectados: {list(bad)}")
         for j in bad:
-            print(f"  walker {j}: log_prob medio = {means[j]:.2f} "
-                  f"(mediana = {med:.2f}, umbral = {med - n_sigma * sigma:.2f})")
+            print(
+                f"  walker {j}: log_prob medio = {means[j]:.2f} "
+                f"(mediana = {med:.2f}, umbral = {med - n_sigma * sigma:.2f})"
+            )
     else:
         print("No se detectaron walkers malos.")
 
@@ -965,7 +976,14 @@ def plot_chains(result, burnin=None, savefig=None):
     param_names = r["param_names"]
     ndim = len(param_names)
 
-    _, _, burnin_used = _get_flat_samples(r, burnin, r.get("thin", 1), quiet=True)
+    _, _, burnin_est = _get_flat_samples(r, burnin, r.get("thin", 1), quiet=True)
+
+    if burnin is not None:
+        burnin_used = burnin
+    else:
+        burnin_used = burnin_est
+
+    chain_plot = chain[burnin_used:, :, :]
 
     fig, axes = plt.subplots(ndim, 1, figsize=(10, 2.5 * ndim), sharex=True)
     if ndim == 1:
@@ -973,13 +991,10 @@ def plot_chains(result, burnin=None, savefig=None):
 
     for i, (ax, name) in enumerate(zip(axes, param_names)):
         for j in range(chain.shape[1]):
-            ax.plot(chain[:, j, i], alpha=0.5, lw=1)
-        ax.axvline(
-            burnin_used, color="k", ls="--", lw=1, label=f"burn-in = {burnin_used}"
-        )
+            ax.plot(chain_plot[:, j, i], alpha=0.5, lw=1)
         ax.set_ylabel(name)
-        ax.legend(fontsize=7, loc="upper right")
-    axes[-1].set_xlabel("Paso")
+        # ax.legend(fontsize=7, loc="upper right")
+    axes[-1].set_xlabel(f"Paso (desde burn-in = {burnin_used})")
     fig.suptitle("Cadenas MCMC", y=1.01)
     plt.tight_layout()
     if savefig:
@@ -1012,35 +1027,21 @@ def plot_lnprob(result, burnin=None, lnprob_cutoff=None, savefig=None):
 
     if burnin is not None:
         burnin_used = burnin
-        cut_data = True
     else:
         burnin_used = burnin_est
-        cut_data = False
+
+    plot_data = log_prob[burnin_used:]
+    x_vals = np.arange(burnin_used, log_prob.shape[0])
 
     fig, ax = plt.subplots(figsize=(10, 4))
-    if cut_data:
-        plot_data = log_prob[burnin_used:]
-        x_vals = np.arange(burnin_used, log_prob.shape[0])
-    else:
-        plot_data = log_prob
-        x_vals = np.arange(log_prob.shape[0])
 
     for j in range(log_prob.shape[1]):
         ax.plot(x_vals, plot_data[:, j], alpha=0.5, lw=1)
 
-    if cut_data:
-        ax.axvline(0, color="k", ls="--", lw=1, label=f"burn-in = {burnin_used}")
         ax.set_xlabel(f"Paso (desde burn-in = {burnin_used})")
         ax.set_title("Log-probabilidad por walker (post burn-in)")
-    else:
-        ax.axvline(
-            burnin_est, color="k", ls="--", lw=1, label=f"burn-in auto = {burnin_est}"
-        )
-        ax.set_xlabel("Paso")
-        ax.set_title("Log-probabilidad por walker")
 
     ax.set_ylabel("ln(prob)")
-    ax.legend(fontsize=7, loc="lower right")
 
     if lnprob_cutoff is not None:
         data_max = np.nanmax(plot_data)
@@ -1205,7 +1206,12 @@ def plot_lc(result, fit=None, burnin=None, nsamples=200, savefig=None, sigma=1.0
             b_s = Binary(bp_s)
             flux_s = LC(b_s, lc_params, phases=phases, w_params=wp_s, wO_params=wOp_s)
             mag_samples[k] = -2.5 * np.log10(flux_s)
-        except (ValueError, ZeroDivisionError, FloatingPointError, np.linalg.LinAlgError):
+        except (
+            ValueError,
+            ZeroDivisionError,
+            FloatingPointError,
+            np.linalg.LinAlgError,
+        ):
             mag_samples[k] = np.nan
 
     lo, hi = _sigma_percentiles(sigma)
@@ -1368,7 +1374,12 @@ def plot_prior_predictive(
             mag = -2.5 * np.log10(flux)
             mag_samples.append(mag)
             ok += 1
-        except (ValueError, ZeroDivisionError, FloatingPointError, np.linalg.LinAlgError):
+        except (
+            ValueError,
+            ZeroDivisionError,
+            FloatingPointError,
+            np.linalg.LinAlgError,
+        ):
             fail += 1
             continue
 
