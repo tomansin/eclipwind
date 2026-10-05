@@ -8,8 +8,8 @@ Referencia: Antokhina (1988)
 
 import numpy as np
 
+from .passbands import resolve_lc_params
 from .utils import (
-    B,
     Dsqrt,
     Rsun,
     cosgamma,
@@ -39,7 +39,8 @@ def LC(binary, lc_params,
         Parámetros fotométricos:
 
         - ``A1``, ``A2``    : albedos de reflexión de primaria y secundaria
-        - ``lmda``          : longitud de onda [µm * 10000]
+        - ``passband``      : banda fotométrica: ``"TESS"``, ``"GaiaG"``,
+          ``"GaiaBP"`` o ``"GaiaRP"``
         - ``beta1``, ``beta2`` : exponentes de oscurecimiento gravitacional
         - ``c1``, ``d1``    : coeficientes de oscurecimiento al limbo (primaria)
         - ``c2``, ``d2``    : coeficientes de oscurecimiento al limbo (secundaria)
@@ -69,7 +70,7 @@ def LC(binary, lc_params,
 
     A1    = lc_params["A1"]
     A2    = lc_params["A2"]
-    lmda  = lc_params["lmda"]
+    bp    = resolve_lc_params(lc_params)
     beta1 = lc_params["beta1"]
     beta2 = lc_params["beta2"]
     c1, d1 = lc_params["c1"], lc_params["d1"]
@@ -83,7 +84,7 @@ def LC(binary, lc_params,
     T2 = roche2.calc_T(binary.Teff2, beta2, A2, L1)
 
     # Flujo de referencia en cuadratura
-    f25 = binary.flux25(T1, T2, lmda, c1, d1, c2, d2, w_params, wO_params)
+    f25 = binary.flux25(T1, T2, bp, c1, d1, c2, d2, w_params, wO_params)
 
     fluxes = []
 
@@ -125,8 +126,8 @@ def LC(binary, lc_params,
             xv2, yv2, zv2 = xv2[mask2], yv2[mask2], zv2[mask2]
             dSv2, Tv2, cogamv2 = dSv2[mask2], Tv2[mask2], cogamv2[mask2]
 
-        dI1 = B(lmda, Tv1) * Dsqrt(cogamv1, c1, d1) * cogamv1 * dSv1
-        dI2 = B(lmda, Tv2) * Dsqrt(cogamv2, c2, d2) * cogamv2 * dSv2
+        dI1 = bp.intensity(Tv1) * Dsqrt(cogamv1, c1, d1) * cogamv1 * dSv1
+        dI2 = bp.intensity(Tv2) * Dsqrt(cogamv2, c2, d2) * cogamv2 * dSv2
 
         # Atenuación por viento estelar
         if w_params["wind"]:

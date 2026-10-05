@@ -20,6 +20,7 @@ import numpy as np
 
 from .binary import Binary
 from .lc import LC
+from .roche import Roche
 from .utils import route_params
 
 # ── Funciones de log-probabilidad ────────────────────────────────────────────
@@ -44,7 +45,7 @@ def _strip_jitter(param_names, theta=None):
 
     ``jitter`` no es un parámetro físico del modelo (``Binary``/``LC``),
     solo se usa en el likelihood. Filtrarlo evita pasarlo a
-    ``route_params`` y ``Binary`` por descuido.
+    ``route_params`` / ``Binary`` por descuido.
 
     Parameters
     ----------
@@ -70,13 +71,205 @@ def _get_bound(bounds, name):
     """
     Devuelve ``(lo, hi)`` normalizado para ``name`` en ``bounds``.
 
-    Acepta ``None`` en cualquiera de los extremos y lo convierte en
+    Acepta ``None`` en cualquiera de los extremos y lo convierte a
     ``±inf``. Si ``name`` no está en ``bounds``, devuelve ``(-inf, inf)``.
     """
     lo, hi = bounds.get(name, (None, None))
     lo = -np.inf if lo is None else lo
     hi = np.inf if hi is None else hi
     return lo, hi
+
+
+def _mu_from_ratio(musum, muratio):
+    """
+    Convierte suma y razón de llenado a los factores de llenado.
+
+    ``musum = mu1 + mu2`` y ``muratio = mu2/mu1``, de modo que
+    ``mu1 = musum/(1 + muratio)`` y ``mu2 = musum*muratio/(1 + muratio)``.
+
+    Parameters
+    ----------
+    musum : float
+        Suma de los factores de llenado, ``mu1 + mu2``.
+    muratio : float
+        Razón de llenado, ``mu2/mu1``.
+
+    Returns
+    -------
+    (mu1, mu2)
+        Factores de llenado de la primaria y la secundaria.
+
+    Raises
+    ------
+    ValueError
+        Si ``muratio <= -1`` o si algún factor de llenado queda fuera del
+        rango físico ``0 < mu <= 1``.
+    """
+    if muratio <= -1.0:
+        raise ValueError(f"muratio debe ser > -1; se dio {muratio}")
+    mu1 = musum / (1.0 + muratio)
+    mu2 = musum * muratio / (1.0 + muratio)
+    if not (0.0 < mu1 <= 1.0) or not (0.0 < mu2 <= 1.0):
+        raise ValueError(
+            f"Factores de llenado fuera de rango físico (0, 1]: "
+            f"mu1={mu1:.6g}, mu2={mu2:.6g} (musum={musum:.6g}, "
+            f"muratio={muratio:.6g})"
+        )
+    return mu1, mu2
+
+
+def _expand_params(param_names, theta, b_params, w_params, wO_params):
+    """
+    Ruta los parámetros muestreados al modelo, resolviendo la
+    reparametrización de los factores de llenado.
+
+    Si aparecen ``"musum"`` o ``"muratio"``, se combinan para obtener
+    ``mu1`` y ``mu2`` (los nombres derivados se reemplazan por estos en
+    el vector que llega al modelo). Si el usuario muestrea ``"mu1"`` o
+    ``"mu2"`` directamente, se usan tal cual.
+
+    En ambos casos se valida que los factores de llenado queden en el
+    rango físico ``0 < mu <= 1``; si no, se lanza ``ValueError``.
+
+    Parameters
+    ----------
+    param_names : list of str
+        Nombres de los parámetros muestreados, en orden.
+    theta : array_like
+        Valores de esos parámetros.
+    b_params, w_params, wO_params : dict
+        Parámetros base, con los valores fijos.
+
+    Returns
+    -------
+    (bp, wp, wOp)
+        Dicionarios de parámetros para ``Binary`` / ``LC``.
+
+    Raises
+    ------
+    ValueError
+        Si algún par ``musum``/``muratio`` es inválido o inconsistente.
+    """
+    names = list(param_names)
+    values = np.asarray(theta, dtype=float)
+
+    if "musum" in names or "muratio" in names:
+        sampled = dict(zip(names, values))
+
+        musum = sampled.get("musum")
+        if musum is None:
+            musum = b_params.get("musum")
+        if musum is None:
+            musum = b_params["mu1"] + b_params["mu2"]
+
+        muratio = sampled.get("muratio")
+        if muratio is None:
+            muratio = b_params.get("muratio")
+        if muratio is None:
+            if b_params["mu1"] == 0:
+                raise ValueError(
+                    "No se puede deducir ``muratio`` de ``mu1 = 0``; "
+                    "fijá ``muratio`` en ``b_params`` o muestrealo."
+                )
+            muratio = b_params["mu2"] / b_params["mu1"]
+
+        mu1, mu2 = _mu_from_ratio(musum, muratio)
+
+        # Reemplazar los nombres derivados por mu1/mu2 en el orden original
+        keep = [n for n in names if n not in ("musum", "muratio")]
+        keep_vals = [sampled[n] for n in keep]
+        insert_at = min(
+            (i for i, n in enumerate(names) if n in ("musum", "muratio")),
+            default=len(keep),
+        )
+        keep.insert(insert_at, "mu1")
+        keep.insert(insert_at + 1, "mu2")
+        keep_vals = np.array(
+            [mu1 if n == "mu1" else mu2 if n == "mu2" else sampled[n] for n in keep],
+            dtype=float,
+        )
+        names, values = keep, keep_vals
+
+    return route_params(names, values, b_params, w_params, wO_params)
+
+
+def _critical_radii(b_params):
+    """
+    Radios polares de los lóbulos críticos, en unidades de ``a``.
+
+    Dependen solo del parámetro ``q`` (y del tamaño de grilla ``N``), no
+    del factor de llenado, así que se calculan una sola vez.
+
+    Parameters
+    ----------
+    b_params : dict
+        Parámetros base del binario (se usan ``q``, ``N1`` y ``N2``).
+
+    Returns
+    -------
+    (Rp_cr1, Rp_cr2)
+        Radios polares críticos de primaria y secundaria, adimensionales.
+    """
+    q = b_params["q"]
+    rp1 = Roche(q, 1.0, 1, b_params["N1"]).Rp_cr
+    rp2 = Roche(1.0 / q, 1.0, 1, b_params["N2"]).Rp_cr
+    return rp1, rp2
+
+
+def _derived_samples(result, flat, b_params):
+    """
+    Calcula los parámetros derivados del posterior, muestra a muestra.
+
+    Resuelve ``mu1``/``mu2`` desde la reparametrización
+    ``(musum, muratio)`` o los toma directo si se muestrearon, y devuelve
+    además los radios polares de Roche ``Rp1`` y ``Rp2``.
+
+    Parameters
+    ----------
+    result : dict
+        Resultado de ``run_mcmc`` (ya cargado).
+    flat : ndarray
+        Muestras aplanadas post-burn-in, ``(nsamples, ndim)``.
+    b_params : dict
+        Parámetros base del binario.
+
+    Returns
+    -------
+    dict
+        ``{"mu1": ndarray, "mu2": ndarray, "Rp1": ndarray, "Rp2": ndarray}``
+        con un valor por muestra. ``Rp1`` y ``Rp2`` son adimensionales
+        (unidades de ``a``).
+    """
+    param_names = [str(n) for n in result["param_names"]]
+    values = dict(zip(param_names, np.asarray(flat, dtype=float).T))
+
+    if "musum" in values or "muratio" in values:
+        musum = values.get("musum")
+        muratio = values.get("muratio")
+        if musum is None or muratio is None:
+            raise ValueError(
+                "Para reportar mu1/mu2 hacen falta ambos: 'musum' y 'muratio'."
+            )
+        mu1 = musum / (1.0 + muratio)
+        mu2 = musum * muratio / (1.0 + muratio)
+    else:
+        for key in ("mu1", "mu2"):
+            if key not in values:
+                raise ValueError(
+                    "Falta 'mu1' o 'mu2' en la cadena; no se pueden derivar "
+                    "los factores de llenado."
+                )
+        mu1 = values["mu1"]
+        mu2 = values["mu2"]
+
+    rp_cr1, rp_cr2 = _critical_radii(b_params)
+
+    return {
+        "mu1": mu1,
+        "mu2": mu2,
+        "Rp1": rp_cr1 * mu1,
+        "Rp2": rp_cr2 * mu2,
+    }
 
 
 def _log_likelihood(
@@ -105,7 +298,9 @@ def _log_likelihood(
 
     names_clean, theta_clean = _strip_jitter(param_names, theta)
 
-    bp, wp, wOp = route_params(names_clean, theta_clean, b_params, w_params, wO_params)
+    bp, wp, wOp = _expand_params(
+        names_clean, theta_clean, b_params, w_params, wO_params
+    )
     b = Binary(bp)
     model_flux = LC(b, lc_params, phases=phases, w_params=wp, wO_params=wOp)
     model_mag = -2.5 * np.log10(model_flux)
@@ -416,7 +611,7 @@ def run_mcmc(
 
     prev_result = None
     if resume is not None:
-        prev_result = _load_result(resume)
+        prev_result = load_result(resume)
         prev_nwalkers = prev_result["nwalkers"]
         if nwalkers is not None and nwalkers != prev_nwalkers:
             raise ValueError(
@@ -610,7 +805,7 @@ def run_mcmc(
 # ── Análisis de resultados ───────────────────────────────────────────────────
 
 
-def _load_result(result):
+def load_result(result):
     """Carga resultado desde dict o archivo .npz."""
     if isinstance(result, (str, bytes)):
         data = np.load(result, allow_pickle=True)
@@ -654,6 +849,14 @@ def best_fit(result, burnin=None, sigma=1.0):
     """
     Encuentra el mejor modelo a partir de las cadenas MCMC.
 
+    Además de los parámetros muestreados, reporta los derivados: los
+    factores de llenado ``mu1`` y ``mu2`` y los radios polares de Roche
+    ``Rp1`` y ``Rp2``.
+
+    Si en la cadena se muestrearon ``musum`` y ``muratio`` en lugar de
+    ``mu1`` y ``mu2``, los factores de llenado se derivan con
+    ``mu1 = musum/(1 + muratio)`` y ``mu2 = musum*muratio/(1 + muratio)``.
+
     Parameters
     ----------
     result : dict or str
@@ -666,13 +869,15 @@ def best_fit(result, burnin=None, sigma=1.0):
     Returns
     -------
     dict
-        ``best`` (percentil 50), ``chi2_best``, ``chi2_red``,
+        ``best`` (percentil 50 de los parámetros muestreados),
+        ``derived`` (percentil 50, error inferior y superior de ``mu1``,
+        ``mu2``, ``Rp1`` y ``Rp2``), ``chi2_best``, ``chi2_red``,
         ``chi2_best_raw``, ``chi2_red_raw``,
         ``N_data``, ``N_params``, ``burnin_used``.
         ``chi2_red`` usa el jitter de la mediana (error efectivo);
         ``chi2_red_raw`` usa solo ``mag_err``.
     """
-    r = _load_result(result)
+    r = load_result(result)
     param_names = r["param_names"]
     N_data = len(r["phase"])
     N_params = len(param_names)
@@ -690,7 +895,7 @@ def best_fit(result, burnin=None, sigma=1.0):
 
     # Chi² del mejor modelo (mediana)
     names_clean, best_clean = _strip_jitter(param_names, best_vals)
-    bp, wp, wOp = route_params(
+    bp, wp, wOp = _expand_params(
         names_clean, best_clean, r["b_params"], r["w_params"], r["wO_params"]
     )
     b = Binary(bp)
@@ -733,8 +938,19 @@ def best_fit(result, burnin=None, sigma=1.0):
         q_m, q_p = q_mid - q_lo, q_hi - q_mid
         print(f"  {name} = {q_mid:.4f}  -{q_m:.4f} / +{q_p:.4f}")
 
+    # Parámetros derivados: factores de llenado y radios polares
+    derived_arrays = _derived_samples(r, flat, r["b_params"])
+    derived = {}
+    print("\nDerivados:")
+    for name, arr in derived_arrays.items():
+        q_lo, q_mid, q_hi = np.percentile(arr, [lo, 50, hi])
+        derived[name] = (q_mid, q_mid - q_lo, q_hi - q_mid)
+        print(f"  {name} = {q_mid:.4f}  -{q_mid - q_lo:.4f} / +{q_hi - q_mid:.4f}")
+    print("  (Rp1, Rp2 en unidades de a)")
+
     return {
         "best": best,
+        "derived": derived,
         "chi2_best": chi2_best,
         "chi2_red": chi2_red,
         "chi2_best_raw": chi2_best_raw,
@@ -745,50 +961,6 @@ def best_fit(result, burnin=None, sigma=1.0):
         "flat_samples": flat,
         "flat_log_prob": flat_lp,
     }
-
-
-def uncertainties(result, fit=None, burnin=None, sigma=1.0):
-    """
-    Calcula incertezas a partir de las cadenas MCMC.
-
-    Parameters
-    ----------
-    result : dict or str
-        Salida de ``run_mcmc`` o ruta a un archivo ``.npz``.
-    fit : dict, optional
-        Salida de ``best_fit``. Si se provee, reutiliza las muestras.
-    burnin : int or None
-        Pasos a descartar. Si None, se estima automáticamente.
-    sigma : float
-        Nivel de confianza de las incertezas (default: 1.0).
-
-    Returns
-    -------
-    dict
-        ``{nombre: (valor, err_lo, err_hi)}`` para cada parámetro.
-    """
-    r = _load_result(result)
-    param_names = r["param_names"]
-
-    if fit is not None and "flat_samples" in fit:
-        flat = fit["flat_samples"]
-    else:
-        flat, _, _ = _get_flat_samples(r, burnin, r.get("thin", 1), quiet=True)
-
-    if fit is None:
-        fit = best_fit(r, burnin=burnin, sigma=sigma)
-
-    lo, hi = _sigma_percentiles(sigma)
-    errs = {}
-    print(f"Incertezas ({sigma:.0f}σ, percentiles {lo:.1f}-50-{hi:.1f}):")
-    for i, name in enumerate(param_names):
-        p_lo, p50, p_hi = np.percentile(flat[:, i], [lo, 50, hi])
-        err_lo = p50 - p_lo
-        err_hi = p_hi - p50
-        errs[name] = (p50, err_lo, err_hi)
-        print(f"  {name} = {p50:.4f}  -{err_lo:.4f} / +{err_hi:.4f}")
-
-    return errs
 
 
 def diagnostics(result, fit=None, burnin=None):
@@ -815,7 +987,7 @@ def diagnostics(result, fit=None, burnin=None):
         ``chi2_red``, ``converged`` (bool), ``acceptable`` (bool).
         ``converged`` requiere ratio > 100; ``acceptable`` ratio > 50.
     """
-    r = _load_result(result)
+    r = load_result(result)
     param_names = r["param_names"]
     chain = r["chain"]
     nsteps = chain.shape[0]
@@ -869,13 +1041,62 @@ def diagnostics(result, fit=None, burnin=None):
     }
 
 
-def identify_bad_walkers(result, burnin=None, n_sigma=2.0):
+def _walker_mahalanobis(result, burnin_used):
     """
-    Detecta walkers atascados (no convergentes) por su log-probabilidad.
+    Distancia de Mahalanobis de cada walker al centro del ensemble.
 
-    Compara el ``log_prob`` medio post-burn-in de cada walker contra la
-    mediana del conjunto. Un walker atascado queda sistemáticamente en
-    una zona de baja probabilidad y se detecta como outlier.
+    Cada walker se resume por su vector de parámetros medio post-burn-in.
+    La distancia mide cuán lejos está ese vector del centro del conjunto,
+    en unidades de la dispersión entre walkers y teniendo en cuenta las
+    correlaciones entre parámetros.
+
+    Returns
+    -------
+    maha : ndarray
+        Distancia de Mahalanobis por walker (shape ``(nwalkers,)``).
+    means : ndarray
+        Vector de parámetros medio por walker (shape ``(nwalkers, ndim)``).
+    center : ndarray
+        Mediana de ``means`` sobre los walkers.
+    """
+    chain = result["chain"]
+    post = chain[burnin_used:]
+
+    means = post.mean(axis=0)  # (nwalkers, ndim)
+    center = np.median(means, axis=0)
+
+    ndim = means.shape[1]
+    if len(means) <= ndim:
+        # No hay suficientes walkers para estimar la covarianza.
+        return np.zeros(len(means)), means, center
+
+    cov = np.cov(means.T)
+    inv = np.linalg.pinv(cov)
+
+    delta = means - center
+    maha = np.sqrt(np.einsum("ij,jk,ik->i", delta, inv, delta))
+
+    return maha, means, center
+
+
+def identify_bad_walkers(result, burnin=None, n_sigma=2.0, method="both", alpha=0.01):
+    """
+    Detecta walkers atascados (no convergentes).
+
+    Se aplican dos criterios independientes:
+
+    - ``logprob``: el ``log_prob`` medio post-burn-in de cada walker se
+      compara contra la mediana del conjunto. Detecta walkers en zonas de
+      baja probabilidad.
+    - ``distance``: se compara el vector de parámetros medio de cada
+      walker contra el centro del ensemble mediante la distancia de
+      Mahalanobis. Detecta walkers atascados en una región *distinta* de
+      parámetros, incluso si su ``log_prob`` es igual o mayor al del resto.
+
+    El criterio ``distance`` es necesario cuando la posterior está
+    degenerada: en ese caso un walker atascado en otra parte de la
+    cresta tiene prácticamente la misma ``log_prob`` que el conjunto y
+    resulta invisible para el criterio ``logprob``.
 
     Parameters
     ----------
@@ -885,34 +1106,99 @@ def identify_bad_walkers(result, burnin=None, n_sigma=2.0):
         Pasos a descartar. Si None, se estima automáticamente.
     n_sigma : float
         Umbral en desviaciones estándar robustas (MAD) por debajo de la
-        mediana para marcar un walker como malo (default: 2.0).
+        mediana para el criterio ``logprob`` (default: 2.0).
+    method : {"both", "logprob", "distance"}
+        Criterio(s) a aplicar. ``"both"`` devuelve la unión de los dos
+        (default).
+    alpha : float
+        Falsa alarma del criterio ``distance``. El umbral es
+        ``sqrt(chi2.ppf(1 - alpha, ndim))``, que para ``ndim=6`` y
+        ``alpha=0.01`` da ``4.10`` (default: 0.01).
 
     Returns
     -------
     list of int
         Índices de los walkers detectados como no convergentes.
+
+    Notes
+    -----
+    El criterio ``distance`` asume que las regiones apartadas son
+    no-convergencia. Si la posterior es genuinamente multimodal, puede
+    marcar como "malo" un walker que explore un segundo modo real.
     """
-    r = _load_result(result)
+    if method not in ("both", "logprob", "distance"):
+        raise ValueError(
+            f"method debe ser 'both', 'logprob' o 'distance'; se dio {method!r}"
+        )
+    if not 0.0 < alpha < 1.0:
+        raise ValueError(f"alpha debe estar en (0, 1); se dio {alpha}")
+
+    r = load_result(result)
     log_prob = r["log_prob"]
 
     _, _, burnin_used = _get_flat_samples(r, burnin, r.get("thin", 1), quiet=True)
 
-    means = log_prob[burnin_used:].mean(axis=0)  # (nwalkers,)
-    med = np.median(means)
-    mad = np.median(np.abs(means - med))
-    sigma = 1.4826 * mad if mad > 0 else means.std()
+    bad_lp = np.zeros(log_prob.shape[1], dtype=bool)
+    bad_dist = np.zeros(log_prob.shape[1], dtype=bool)
+    info = {}
 
-    bad = np.where(means < med - n_sigma * sigma)[0]
+    if method in ("both", "logprob"):
+        means_lp = log_prob[burnin_used:].mean(axis=0)  # (nwalkers,)
+        med = np.median(means_lp)
+        mad = np.median(np.abs(means_lp - med))
+        sigma = 1.4826 * mad if mad > 0 else means_lp.std()
+        bad_lp = means_lp < med - n_sigma * sigma
+        info["logprob"] = (means_lp, med, med - n_sigma * sigma)
+
+    if method in ("both", "distance"):
+        from scipy.stats import chi2
+
+        maha, means_p, center = _walker_mahalanobis(r, burnin_used)
+        ndim = means_p.shape[1]
+        if len(means_p) > ndim:
+            thresh = np.sqrt(chi2.ppf(1.0 - alpha, ndim))
+            bad_dist = maha > thresh
+        else:
+            thresh = np.inf
+            print(
+                f"WARNING: hay {len(means_p)} walkers para {ndim} parámetros; "
+                "no se puede aplicar el criterio de distancia."
+            )
+        info["distance"] = (maha, thresh, means_p, center)
+
+    bad = np.where(bad_lp | bad_dist)[0]
+
+    param_names = r.get("param_names")
+    param_names = None if param_names is None else [str(n) for n in param_names]
 
     if len(bad) > 0:
         print(f"Walkers malos detectados: {list(bad)}")
-        for j in bad:
-            print(
-                f"  walker {j}: log_prob medio = {means[j]:.2f} "
-                f"(mediana = {med:.2f}, umbral = {med - n_sigma * sigma:.2f})"
-            )
     else:
         print("No se detectaron walkers malos.")
+
+    if "logprob" in info:
+        means_lp, med, cut = info["logprob"]
+        for j in bad_lp.nonzero()[0]:
+            print(
+                f"  walker {j}: log_prob medio = {means_lp[j]:.2f} "
+                f"(mediana = {med:.2f}, umbral = {cut:.2f})"
+            )
+
+    if "distance" in info:
+        maha, thresh, means_p, center = info["distance"]
+        for j in bad_dist.nonzero()[0]:
+            extra = ""
+            if param_names is not None:
+                dev = means_p[j] - center
+                i_max = int(np.argmax(np.abs(dev)))
+                extra = (
+                    f"  (desvío mayor: {param_names[i_max]} = "
+                    f"{means_p[j, i_max]:.6g} vs {center[i_max]:.6g})"
+                )
+            print(
+                f"  walker {j}: Mahalanobis = {maha[j]:.2f} "
+                f"(umbral = {thresh:.2f}){extra}"
+            )
 
     return list(bad)
 
@@ -937,7 +1223,7 @@ def drop_walkers(result, idx):
     dict
         Copia del resultado con los walkers filtrados.
     """
-    r = _load_result(result)
+    r = load_result(result)
     r = dict(r)
 
     if isinstance(idx, (int, np.integer)):
@@ -971,7 +1257,7 @@ def plot_chains(result, burnin=None, savefig=None):
     savefig : str, optional
         Si se provee, guarda la figura con ese nombre.
     """
-    r = _load_result(result)
+    r = load_result(result)
     chain = r["chain"]
     param_names = r["param_names"]
     ndim = len(param_names)
@@ -1018,7 +1304,7 @@ def plot_lnprob(result, burnin=None, lnprob_cutoff=None, savefig=None):
     savefig : str, optional
         Si se provee, guarda la figura con ese nombre.
     """
-    r = _load_result(result)
+    r = load_result(result)
     log_prob = r["log_prob"]
 
     tau_est = _estimate_tau(r["chain"])
@@ -1075,7 +1361,7 @@ def plot_corner(result, fit=None, burnin=None, savefig=None, sigma=1.0):
     """
     import corner
 
-    r = _load_result(result)
+    r = load_result(result)
     param_names = r["param_names"]
 
     if fit is not None and "flat_samples" in fit:
@@ -1153,7 +1439,7 @@ def plot_lc(result, fit=None, burnin=None, nsamples=200, savefig=None, sigma=1.0
     sigma : float
         Nivel de confianza de la banda de incertezas (default: 1.0).
     """
-    r = _load_result(result)
+    r = load_result(result)
 
     if fit is not None and "flat_samples" in fit:
         flat = fit["flat_samples"]
@@ -1187,7 +1473,7 @@ def plot_lc(result, fit=None, burnin=None, nsamples=200, savefig=None, sigma=1.0
     # Mejor modelo (mediana)
     best_vals = [best[name] for name in param_names]
     names_clean, best_clean = _strip_jitter(param_names, np.asarray(best_vals))
-    bp, wp, wOp = route_params(names_clean, best_clean, b_params, w_params, wO_params)
+    bp, wp, wOp = _expand_params(names_clean, best_clean, b_params, w_params, wO_params)
     b = Binary(bp)
     best_flux = LC(b, lc_params, phases=phases, w_params=wp, wO_params=wOp)
     best_mag = -2.5 * np.log10(best_flux)
@@ -1200,7 +1486,7 @@ def plot_lc(result, fit=None, burnin=None, nsamples=200, savefig=None, sigma=1.0
     mag_samples = np.empty((len(idx_samples), len(phases)))
     for k, idx in enumerate(idx_samples):
         try:
-            bp_s, wp_s, wOp_s = route_params(
+            bp_s, wp_s, wOp_s = _expand_params(
                 names_clean, flat[idx][jitter_mask], b_params, w_params, wO_params
             )
             b_s = Binary(bp_s)
@@ -1366,7 +1652,7 @@ def plot_prior_predictive(
 
         try:
             names_clean, theta_clean = _strip_jitter(param_names, theta)
-            bp, wp, wOp = route_params(
+            bp, wp, wOp = _expand_params(
                 names_clean, theta_clean, b_params, w_params, wO_params
             )
             b = Binary(bp)

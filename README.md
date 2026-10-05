@@ -49,7 +49,7 @@ b_params = {
 
 # Parámetros fotométricos
 lc_params = {
-    'A1': 1, 'A2': 1, 'lmda': 8000,
+    'A1': 1, 'A2': 1, 'passband': 'TESS',
     'beta1': 0.25, 'beta2': 0.25,
     'c1': -0.26, 'd1': 0.68, 'c2': -0.25, 'd2': 0.67,
 }
@@ -131,11 +131,42 @@ nohup python run_mcmc.py > run_mcmc.log 2>&1 &
 
 | Función | Descripción |
 |---------|-------------|
-| `best_fit(result, burnin, sigma)` | Mejor modelo (mediana) con incertezas e impresión del ajuste |
-| `uncertainties(result, fit, burnin, sigma)` | Incertezas por percentiles para cada parámetro |
+| `best_fit(result, burnin, sigma)` | Mejor modelo (mediana) con incertezas, derivados (`mu1`, `mu2`, `Rp1`, `Rp2`) e impresión del ajuste |
 | `diagnostics(result, fit, burnin)` | Convergencia (τ, ESS, ratio) y bondad del ajuste |
-| `identify_bad_walkers(result, burnin, n_sigma)` | Detecta walkers atascados por su log-probabilidad |
+| `identify_bad_walkers(result, burnin, n_sigma, method, alpha)` | Detecta walkers atascados por log-probabilidad y/o distancia en el espacio de parámetros |
 | `drop_walkers(result, idx)` | Devuelve el resultado sin los walkers indicados |
+
+`best_fit` reporta, además de los parámetros muestreados, los derivados: los factores de llenado `mu1`/`mu2` y los radios polares de Roche `Rp1`/`Rp2` (adimensionales, en unidades de `a`). Su incerteza sale de los percentiles del posterior, muestra a muestra.
+
+### Reparametrización de los factores de llenado
+
+En vez de muestrear `mu1` y `mu2`, se pueden muestrear `musum` y `muratio`:
+
+```python
+priors = {
+    "musum":   (1.15, 0.05),   # mu1 + mu2
+    "muratio": (1.03, 0.05),   # mu2 / mu1
+    "incl":    (75, 1),
+    "w:logQ":  (-8.60, 0.2),
+    "jitter":  (0.01, 0.01),
+}
+bounds = {
+    "jitter":  (0.0, None),
+    "musum":   (1e-6, None),
+    "muratio": (1e-6, None),
+}
+```
+
+`mcmc.py` resuelve `mu1 = musum/(1 + muratio)` y `mu2 = musum*muratio/(1 + muratio)` antes de evaluar el modelo, y valida que ambos queden en el rango físico `0 < mu <= 1` (si no, la muestra se rechaza). Los priors son gaussianos directos sobre `musum`/`muratio`, **sin Jacobiano**. Es reparametrización geométrica (con `q` fijo, `muratio` es proporcional a la razón de radios `R2/R1`); no elimina la degeneración de la posterior, pero elimina la fuerte anticorrelación `mu1`–`mu2` y mejora la mezcla.
+
+Se pueden muestrear los dos esquemas en la misma corrida, siempre que `musum`/`muratio` y `mu1`/`mu2` no se pisen.
+
+`identify_bad_walkers` combina dos criterios con `method="both"` (default):
+
+- `logprob`: el `log_prob` medio del walker está más de `n_sigma` MAD por debajo de la mediana. Detecta walkers en zonas de baja probabilidad.
+- `distance`: el vector de parámetros medio del walker está a más de `sqrt(chi2.ppf(1-alpha, ndim))` Mahalanobis del centro del ensemble. **Detecta walkers atascados en otra región aunque su `log_prob` sea igual o mayor**, algo que el criterio `logprob` no ve cuando la posterior está degenerada.
+
+Usá `method="distance"` si la cadena es degenerada, o subí `n_sigma` (por ejemplo `3.0`) si el criterio `logprob` marca falsos positivos por ruido. Sacar walkers atascados no siempre mejora τ: si la ensemble en bloque deriva lentamente a lo largo de una cresta, la lentitud es colectiva y no se corrige quitando walkers.
 
 ### Visualización
 
@@ -156,9 +187,27 @@ Todas las funciones de análisis y gráficos aceptan un `dict` de resultado o la
 |--------|-------------|
 | `binary.py` | Sistema binario con lóbulos de Roche |
 | `lc.py` | Cálculo de curvas de luz |
+| `passbands.py` | Integración sobre el bandpass fotométrico |
 | `roche.py` | Superficies de Roche |
 | `utils.py` | Funciones auxiliares (Kepler, potencial de Roche, vientos) |
 | `mcmc.py` | MCMC bayesiano con emcee |
+
+## Bandpass fotométrico
+
+`lc_params["passband"]` define el filtro y es **obligatorio**. Opciones: `"TESS"`, `"GaiaG"`, `"GaiaBP"`, `"GaiaRP"`. Las curvas de respuesta viven en `passbands/` y se resuelven por nombre.
+
+El flujo se integra sobre la curva de respuesta en **conteo de fotones**:
+
+```
+I(T) = ∫ R(λ) · λ⁻⁴ / (exp(hc/λkT) - 1) dλ
+```
+
+El modelo anterior usaba una longitud de onda central (`lmda`) en lugar del filtro. Los resultados guardados con `lmda` siguen funcionando: se recuperan como una banda delta a esa longitud de onda.
+
+Dos efectos no se modelan y quedan como caveat:
+
+- **Oscurecimiento al limbo**: los coeficientes `c1,d1,c2,d2` se toman constantes en λ (evaluados a la λ efectiva de la banda), no se integran sobre el filtro. Para estrellas WR/O es una buena aproximación porque su atmósfera es casi gris.
+- **Viento**: la atenuación sigue siendo gris (scattering Thomson, independiente de λ); no se incluye dependencia espectral tipo libre-libre.
 
 ## Dependencias
 

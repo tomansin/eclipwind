@@ -10,7 +10,6 @@ import numpy as np
 
 from .roche import Roche
 from .utils import (
-    B,
     Dsqrt,
     Rsun,
     cosgamma,
@@ -88,7 +87,7 @@ class Binary:
     # Flujo en cuadratura (fase 0.25)
     # ------------------------------------------------------------------
 
-    def flux25(self, T1, T2, lmda, c1, d1, c2, d2,
+    def flux25(self, T1, T2, bandpass, c1, d1, c2, d2,
                w_params, wO_params):
         """
         Flujo total en la fase 0.25 (cuadratura), usado como referencia
@@ -98,8 +97,9 @@ class Binary:
         ----------
         T1, T2 : ndarray
             Distribución de temperaturas sobre roche1 y roche2.
-        lmda : float
-            Longitud de onda [µm * 10000].
+        bandpass : Bandpass
+            Banda fotométrica; se usa ``bandpass.intensity(T)`` para obtener
+            la intensidad integrada sobre el filtro.
         c1, d1 : float
             Coeficientes de oscurecimiento al limbo de la primaria.
         c2, d2 : float
@@ -135,8 +135,8 @@ class Binary:
         cogamv2 = cogam2[vis2]
         xv2, yv2, zv2 = self.roche2.x[vis2], self.roche2.y[vis2], self.roche2.z[vis2]
 
-        dI1 = B(lmda, Tv1) * Dsqrt(cogamv1, c1, d1) * cogamv1 * dSv1
-        dI2 = B(lmda, Tv2) * Dsqrt(cogamv2, c2, d2) * cogamv2 * dSv2
+        dI1 = bandpass.intensity(Tv1) * Dsqrt(cogamv1, c1, d1) * cogamv1 * dSv1
+        dI2 = bandpass.intensity(Tv2) * Dsqrt(cogamv2, c2, d2) * cogamv2 * dSv2
 
         if w_params["wind"]:
             dI1, dI2 = self._apply_wind_attenuation_q25(
