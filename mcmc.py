@@ -1351,9 +1351,12 @@ def plot_corner(result, fit=None, burnin=None, savefig=None, sigma=1.0):
     result : dict or str
         Salida de ``run_mcmc`` o ruta a un archivo ``.npz``.
     fit : dict, optional
-        Salida de ``best_fit``.
+        Salida de ``best_fit``. Sólo se usa para reutilizar sus muestras
+        cuando no se pasa ``burnin``.
     burnin : int or None
-        Pasos a descartar. Si None, se estima automáticamente.
+        Pasos a descartar. Si se pasa, **tiene prioridad** sobre el burn-in
+        implícito en ``fit``; si es None, se usa el de ``fit`` o se estima
+        automáticamente.
     savefig : str, optional
         Si se provee, guarda la figura con ese nombre.
     sigma : float
@@ -1364,13 +1367,12 @@ def plot_corner(result, fit=None, burnin=None, savefig=None, sigma=1.0):
     r = load_result(result)
     param_names = r["param_names"]
 
-    if fit is not None and "flat_samples" in fit:
+    # El burn-in explícito manda sobre la caché de ``fit``; si no se pasa
+    # burn-in y hay un ``fit`` con muestras, se reutilizan (caché).
+    if fit is not None and "flat_samples" in fit and burnin is None:
         flat = fit["flat_samples"]
     else:
         flat, _, _ = _get_flat_samples(r, burnin, r.get("thin", 1), quiet=True)
-
-    if fit is None:
-        fit = best_fit(r, burnin=burnin, sigma=sigma)
 
     lo, hi = _sigma_percentiles(sigma)
     fig = corner.corner(
@@ -1429,9 +1431,12 @@ def plot_lc(result, fit=None, burnin=None, nsamples=200, savefig=None, sigma=1.0
     result : dict or str
         Salida de ``run_mcmc`` o ruta a un archivo ``.npz``.
     fit : dict, optional
-        Salida de ``best_fit``.
+        Salida de ``best_fit``. Provee el mejor modelo, ``chi2_red`` y las
+        muestras. Si se pasa ``burnin`` explícito, se recalcula.
     burnin : int or None
-        Pasos a descartar. Si None, se estima automáticamente.
+        Pasos a descartar. Si se pasa, **tiene prioridad** sobre el burn-in
+        implícito en ``fit`` y se recalcula el mejor modelo con él; si es
+        None, se usa ``fit`` (o se estima automáticamente).
     nsamples : int
         Modelos del posterior para la banda de incertezas (default: 200).
     savefig : str, optional
@@ -1441,12 +1446,15 @@ def plot_lc(result, fit=None, burnin=None, nsamples=200, savefig=None, sigma=1.0
     """
     r = load_result(result)
 
-    if fit is not None and "flat_samples" in fit:
+    # El burn-in explícito manda sobre la caché de ``fit``.
+    if fit is not None and "flat_samples" in fit and burnin is None:
         flat = fit["flat_samples"]
     else:
         flat, _, _ = _get_flat_samples(r, burnin, r.get("thin", 1), quiet=True)
 
-    if fit is None:
+    # ``fit`` aporta ``best`` y ``chi2_red``. Si falta, o si se pidió un
+    # burn-in explícito (que puede diferir del de ``fit``), se recalcula.
+    if fit is None or burnin is not None:
         fit = best_fit(r, burnin=burnin, sigma=sigma)
 
     phases = r["phases"]
