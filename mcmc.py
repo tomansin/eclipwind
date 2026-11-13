@@ -5,6 +5,17 @@ Ajuste de curvas de luz por MCMC usando emcee.
 
 Reemplaza el enfoque de grillas de chi² con un muestreo bayesiano
 de la distribución posterior de los parámetros.
+
+Referencias
+-----------
+Foreman-Mackey et al. (2013)   emcee, muestreador de ensemble afín invariante
+                                (la implementación actual es emcee v3,
+                                Foreman-Mackey et al. 2018).
+Good & Weare (2010)             StretchMove, una de las propuestas por defecto.
+ter Braak & Dragulescu (2008)   DEMove, la otra propuesta por defecto.
+Foreman-Mackey (2016)           corner, usado en los corner plots.
+Sharma (2017)                  Revisión de los métodos MCMC bayesianos en
+                                astronomía.
 """
 
 import json

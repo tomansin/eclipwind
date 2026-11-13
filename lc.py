@@ -3,7 +3,15 @@ lc.py
 -----
 Cálculo de la curva de luz de un sistema binario.
 
-Referencia: Antokhina (1988)
+Referencias
+-----------
+Antokhina (1988)          Síntesis de la curva de luz en el modelo de Roche:
+                          integración del flujo sobre los elementos de
+                          superficie visibles, oscurecimiento al limbo y
+                          gravitacional, efecto de reflexión y luz de tercera
+                          componente.
+Antokhina et al. (2013)   Contribución de la absorción en el viento estelar
+                          al flujo de cada elemento de superficie.
 """
 
 import numpy as np

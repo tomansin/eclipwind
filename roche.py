@@ -3,7 +3,14 @@ roche.py
 --------
 Modelo de lóbulo de Roche para una componente de un sistema binario.
 
-Referencia: Antokhina (1988)
+Referencias
+-----------
+Kopal (1959)              Potencial de Roche en el sistema co-rotante.
+Antokhina (1988)          Discretización de la superficie de Roche en
+                          elementos de área, cálculo de la gravedad
+                          superficial y del flujo por elemento.
+Antokhina (1996)          Lóbulo crítico, radio polar y factor de llenado μ.
+von Zeipel (1924)         Oscurecimiento gravitacional (ley de von Zeipel).
 """
 
 import numpy as np
@@ -164,6 +171,8 @@ class Roche:
         Temperatura gravitacional (ley de von Zeipel), sin reflexión.
 
         T0_i = Teff * (g_i / <g>)^beta
+
+        Referencia: von Zeipel (1924).
 
         Parameters
         ----------

@@ -19,6 +19,21 @@ están normalizadas, así que sólo importan los coeficientes relativos.
 Los coeficientes de oscurecimiento al limbo ``(c, d)`` siguen siendo constantes
 con la longitud de onda (no se integran sobre el filtro); ver la documentación
 de ``lc.py``.
+
+Referencias
+-----------
+Riello et al. (2021)   Curvas de respuesta y puntos cero de los bandpass de
+                       Gaia EDR3 (G, BP, RP), en ``passbands/``. El ``ReadMe``
+                       del directorio trae el bibcode y el DOI.
+Ricker et al. (2015)   Respuesta espectral de TESS (600-1000 nm), en
+                       ``passbands/``. El archivo es la versión 2.0 de la
+                       función de respuesta del POC de TESS (R. Vanderspek,
+                       Kavli/MIT), 2020/07/30.
+Ricker et al. (2016)   Descripción de la misión y del pipeline de TESS, para
+                       citar cuando se usan los datos y no sólo el filtro.
+
+Las curvas de respuesta son relativas (sin cero punto). El flujo del modelo
+se normaliza a la cuadratura, así que no hace falta calibración de banda.
 """
 
 from functools import cache

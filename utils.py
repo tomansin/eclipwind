@@ -12,7 +12,21 @@ Incluye:
 - Profundidad óptica por scattering Thomson (viento estelar).
 - Transformaciones de coordenadas.
 
-Referencia: Antokhina (1988, 2013)
+Referencias
+-----------
+Antokhina (1988)          Potencial de Roche, oscurecimiento al limbo y
+                          gravitacional, efecto de reflexión.
+Antokhina (1996)          Potencial de Roche y sistema de referencia
+                          co-rotante.
+Antokhina et al. (2013)   Profundidad óptica por scattering Thomson en el
+                          viento estelar (ec. 1-3), ley de velocidad β (ec. 4)
+                          y geometría del viento (Fig. 2).
+Kopal (1959)              Potencial de Roche.
+van Hamme (1993)          Oscurecimiento al limbo con ley raíz cuadrada.
+von Zeipel (1924)         Oscurecimiento gravitacional (ley de von Zeipel).
+Lamers & Cassinelli (1999) Ley de velocidad β del viento estelar.
+Čokina et al. (2021)      Algoritmo de visibilidad de los elementos de
+                          superficie durante el eclipse (§8).
 """
 
 import numpy as np
@@ -217,6 +231,8 @@ def Dsqrt(cogam, c, d):
 
     D(γ) = 1 - c·(1 - cos γ) - d·(1 - √cos γ)
 
+    Referencia: van Hamme (1993).
+
     Parameters
     ----------
     cogam : float or ndarray
@@ -371,6 +387,10 @@ def V_beta(r, rWR, vinf, beta, V0=10):
     """
     Perfil de velocidad beta del viento estelar.
 
+    v(r) = V0 + (V∞ - V0)·(1 - r*/r)^β
+
+    Referencias: Antokhina et al. (2013), ec. 4; Lamers & Cassinelli (1999).
+
     Parameters
     ----------
     r : float
@@ -399,6 +419,8 @@ def alfa(r, p, rWR, vinf, Mpunto, beta, ze=0.5):
     Corresponde a:
         α(r) = A / (r · v(r) · √(r² - p²))
     donde A = ζ_e · σ_T · Ṁ / (4π · m_p).
+
+    Referencias: Antokhina et al. (2013), ec. 1 y 3.
 
     Parameters
     ----------
@@ -474,10 +496,14 @@ def _tau_scalar(ptA, rS, vinf, Mpunto, beta, ze=0.5, sec=False):
  
     τ = ∫_{s_start}^{∞} _alfa_s ds  [tramo delantero]
       + 2 · ∫_{s_peff}^{s0} _alfa_s ds  [tramo trasero, si ptA[2] < 0]
- 
+
     donde s = sqrt(r² - p²), s_start = sqrt(r_start² - p²),
     s_peff  = sqrt(p_eff² - p²),  s0 = |ptA[2]|.
- 
+
+    Referencias: Antokhina et al. (2013), ec. 1 y 2. La singularidad
+    integrable en r = p se elimina con el cambio de variable, en lugar de la
+    integración con QAGS que usan los originales.
+
     Parameters
     ----------
     ptA : array_like, shape (3,)
@@ -567,6 +593,9 @@ def r2rA(r, theta, irad, comp):
 
     Convierte coordenadas del frame co-rotante de la componente ``comp`` al
     frame proyectado sobre la línea de visión, con el eje z apuntando al observador.
+
+    Referencia: Antokhina et al. (2013), Fig. 2 (geometría y sistema de
+    coordenadas del modelo con viento).
 
     Parameters
     ----------

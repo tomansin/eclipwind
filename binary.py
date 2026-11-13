@@ -3,7 +3,15 @@ binary.py
 ---------
 Sistema binario de dos estrellas con lóbulos de Roche.
 
-Referencia: Antokhina (1988)
+Referencias
+-----------
+Antokhina (1988)          Geometría de Roche, construcción de las superficies
+                          de las componentes y flujo de referencia en
+                          cuadratura (fase 0.25).
+Antokhina (1996)          Definición del factor de llenado del lóbulo crítico
+                          (μ) y de la separación orbital normalizada D.
+Antokhina et al. (2013)   Atenuación del flujo por absorción en el viento
+                          estelar (profundidad óptica y geometría del viento).
 """
 
 import numpy as np
