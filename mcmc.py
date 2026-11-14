@@ -227,6 +227,25 @@ def _critical_radii(b_params):
     return rp1, rp2
 
 
+def _fixed_mu(b_params):
+    """
+    Factores de llenado fijos tomados de ``b_params``.
+
+    Admite que ``b_params`` los defina directamente (``mu1``, ``mu2``) o
+    mediante la reparametrización (``musum``, ``muratio``).
+
+    Returns
+    -------
+    (mu1, mu2) : (float or None, float or None)
+        ``(None, None)`` si ``b_params`` no define los factores.
+    """
+    if "mu1" in b_params and "mu2" in b_params:
+        return float(b_params["mu1"]), float(b_params["mu2"])
+    if "musum" in b_params and "muratio" in b_params:
+        return _mu_from_ratio(b_params["musum"], b_params["muratio"])
+    return None, None
+
+
 def _derived_samples(result, flat, b_params):
     """
     Calcula los parámetros derivados del posterior, muestra a muestra.
@@ -234,6 +253,9 @@ def _derived_samples(result, flat, b_params):
     Resuelve ``mu1``/``mu2`` desde la reparametrización
     ``(musum, muratio)`` o los toma directo si se muestrearon, y devuelve
     además los radios polares de Roche ``Rp1`` y ``Rp2``.
+
+    Si sólo uno de los dos factores fue muestreado, el otro se toma fijo de
+    ``b_params`` y se repite en todas las muestras (con incerteza nula).
 
     Parameters
     ----------
@@ -264,14 +286,24 @@ def _derived_samples(result, flat, b_params):
         mu1 = musum / (1.0 + muratio)
         mu2 = musum * muratio / (1.0 + muratio)
     else:
-        for key in ("mu1", "mu2"):
-            if key not in values:
+        nsamples = np.asarray(flat).shape[0]
+        fixed_mu1, fixed_mu2 = _fixed_mu(b_params)
+
+        def _factor(key):
+            """Factor de llenado muestreado, o fijo en ``b_params``."""
+            if key in values:
+                return np.asarray(values[key], dtype=float)
+            fixed = fixed_mu1 if key == "mu1" else fixed_mu2
+            if fixed is None:
                 raise ValueError(
-                    "Falta 'mu1' o 'mu2' en la cadena; no se pueden derivar "
-                    "los factores de llenado."
+                    f"Falta '{key}' en la cadena y no está fijado en b_params; "
+                    "no se pueden derivar los factores de llenado."
                 )
-        mu1 = values["mu1"]
-        mu2 = values["mu2"]
+            # Factor fijo: se repite en todas las muestras
+            return np.full(nsamples, fixed)
+
+        mu1 = _factor("mu1")
+        mu2 = _factor("mu2")
 
     rp_cr1, rp_cr2 = _critical_radii(b_params)
 
@@ -312,6 +344,17 @@ def _log_likelihood(
     bp, wp, wOp = _expand_params(
         names_clean, theta_clean, b_params, w_params, wO_params
     )
+
+    # Los factores de llenado tienen que estar en el rango físico (0, 1].
+    # Si no, la muestra se rechaza, en lugar de dejar que el resolvedor de
+    # la superficie de Roche falle al convergir.
+    for key in ("mu1", "mu2"):
+        mu = bp.get(key)
+        if mu is not None and not (0.0 < mu <= 1.0):
+            raise ValueError(
+                f"Factor de llenado fuera de rango físico (0, 1]: {key}={mu:.6g}"
+            )
+
     b = Binary(bp)
     model_flux = LC(b, lc_params, phases=phases, w_params=wp, wO_params=wOp)
     model_mag = -2.5 * np.log10(model_flux)
@@ -353,7 +396,13 @@ def _log_posterior(
             w_params,
             wO_params,
         )
-    except (ValueError, ZeroDivisionError, FloatingPointError, np.linalg.LinAlgError):
+    except (
+        ValueError,
+        RuntimeError,
+        ZeroDivisionError,
+        FloatingPointError,
+        np.linalg.LinAlgError,
+    ):
         return -np.inf
     if not np.isfinite(logl):
         return -np.inf
@@ -862,11 +911,14 @@ def best_fit(result, burnin=None, sigma=1.0):
 
     Además de los parámetros muestreados, reporta los derivados: los
     factores de llenado ``mu1`` y ``mu2`` y los radios polares de Roche
-    ``Rp1`` y ``Rp2``.
+    ``Rp1`` y ``Rp2``, y devuelve el juego completo de parámetros del
+    modelo en ``model``.
 
     Si en la cadena se muestrearon ``musum`` y ``muratio`` en lugar de
     ``mu1`` y ``mu2``, los factores de llenado se derivan con
     ``mu1 = musum/(1 + muratio)`` y ``mu2 = musum*muratio/(1 + muratio)``.
+    Si sólo se muestreó uno de los dos factores, el otro se toma fijo de
+    ``b_params``.
 
     Parameters
     ----------
@@ -882,9 +934,11 @@ def best_fit(result, burnin=None, sigma=1.0):
     dict
         ``best`` (percentil 50 de los parámetros muestreados),
         ``derived`` (percentil 50, error inferior y superior de ``mu1``,
-        ``mu2``, ``Rp1`` y ``Rp2``), ``chi2_best``, ``chi2_red``,
-        ``chi2_best_raw``, ``chi2_red_raw``,
-        ``N_data``, ``N_params``, ``burnin_used``.
+        ``mu2``, ``Rp1`` y ``Rp2``), ``model`` (el juego completo de
+        parámetros, con los muestreados reemplazando a los fijos),
+        ``params_unc`` (percentil 50 y errores de cada parámetro
+        muestreado), ``chi2_best``, ``chi2_red``, ``chi2_best_raw``,
+        ``chi2_red_raw``, ``N_data``, ``N_params``, ``burnin_used``.
         ``chi2_red`` usa el jitter de la mediana (error efectivo);
         ``chi2_red_raw`` usa solo ``mag_err``.
     """
@@ -959,9 +1013,27 @@ def best_fit(result, burnin=None, sigma=1.0):
         print(f"  {name} = {q_mid:.4f}  -{q_mid - q_lo:.4f} / +{q_hi - q_mid:.4f}")
     print("  (Rp1, Rp2 en unidades de a)")
 
+    # Incertezas de los parámetros muestreados, al mismo nivel de confianza
+    params_unc = {}
+    for i, name in enumerate(param_names):
+        q_lo, q_mid, q_hi = np.percentile(flat[:, i], [lo, 50, hi])
+        params_unc[name] = (q_mid, q_mid - q_lo, q_hi - q_mid)
+
+    # Modelo completo: los parámetros fijos con los valores muestreados encima.
+    # ``bp``/``wp``/``wOp`` ya vienen resueltos por ``_expand_params``, que
+    # además traduce la reparametrización (musum, muratio) a (mu1, mu2).
+    model = {
+        "b_params": dict(bp),
+        "lc_params": dict(r["lc_params"]),
+        "w_params": dict(wp) if wp else None,
+        "wO_params": dict(wOp) if wOp else None,
+    }
+
     return {
         "best": best,
         "derived": derived,
+        "model": model,
+        "params_unc": params_unc,
         "chi2_best": chi2_best,
         "chi2_red": chi2_red,
         "chi2_best_raw": chi2_best_raw,

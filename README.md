@@ -131,12 +131,36 @@ nohup python run_mcmc.py > run_mcmc.log 2>&1 &
 
 | Función | Descripción |
 |---------|-------------|
-| `best_fit(result, burnin, sigma)` | Mejor modelo (mediana) con incertezas, derivados (`mu1`, `mu2`, `Rp1`, `Rp2`) e impresión del ajuste |
+| `best_fit(result, burnin, sigma)` | Mejor modelo (mediana) con incertezas, derivados (`mu1`, `mu2`, `Rp1`, `Rp2`), modelo completo (`model`) e impresión del ajuste |
 | `diagnostics(result, fit, burnin)` | Convergencia (τ, ESS, ratio) y bondad del ajuste |
 | `identify_bad_walkers(result, burnin, n_sigma, method, alpha)` | Detecta walkers atascados por log-probabilidad y/o distancia en el espacio de parámetros |
 | `drop_walkers(result, idx)` | Devuelve el resultado sin los walkers indicados |
 
 `best_fit` reporta, además de los parámetros muestreados, los derivados: los factores de llenado `mu1`/`mu2` y los radios polares de Roche `Rp1`/`Rp2` (adimensionales, en unidades de `a`). Su incerteza sale de los percentiles del posterior, muestra a muestra.
+
+El dict que devuelve tiene estas claves:
+
+| clave | contenido |
+|-------|-----------|
+| `best` | valor mediano de cada parámetro **muestreado** |
+| `derived` | `mu1`, `mu2`, `Rp1`, `Rp2` como `(valor, -error, +error)` |
+| `model` | el juego completo de parámetros, listo para volver a evaluar el modelo: `b_params`, `lc_params`, `w_params`, `wO_params`, con los valores muestreados reemplazando a los fijos |
+| `params_unc` | `(valor, -error, +error)` de cada parámetro muestreado, al mismo `sigma` |
+| `chi2_red`, `chi2_red_raw` | bondad del ajuste, con y sin jitter |
+| `N_data`, `N_params`, `burnin_used` | metadatos del ajuste |
+| `flat_samples`, `flat_log_prob` | el posterior aplanado |
+
+`model` se arma con los parámetros fijos de la corrida más los valores muestreados encima, así que alcanza con:
+
+```python
+fit = mcmc.best_fit(result)
+b = ew.Binary(fit["model"]["b_params"])
+lc = ew.LC(b, fit["model"]["lc_params"],
+           w_params=fit["model"]["w_params"],
+           wO_params=fit["model"]["wO_params"])
+```
+
+Si se muestrearon `musum` y `muratio`, en `model["b_params"]` ya vienen resueltos como `mu1` y `mu2`.
 
 ### Reparametrización de los factores de llenado
 
