@@ -23,6 +23,8 @@ Basado en Antokhina (1988, 1996, 2013).
   - Detección y descarte de walkers no convergentes
   - Nivel de confianza (σ) configurable en análisis y gráficos
 - Generación de scripts para ejecución en background (nohup)
+- Control de corridas en background: listarlas (`find_runs`) y detener el grupo de procesos completo (`kill_runs`)
+- Grilla de fases no uniforme, con más puntos en los eclipses (`make_phase_grid`)
 - Visualización: corner plots, cadenas MCMC, log-probabilidad, curvas de luz y prior predictivo
 
 ## Instalación
@@ -89,6 +91,18 @@ mcmc.plot_corner(result, sigma=2.0)
 mcmc.plot_lc(result, savefig="lc.png")
 ```
 
+### Grilla de fases
+
+La curva modelo se evalúa en una grilla de fases y después se interpola a las fases observadas. Con pocos puntos, la interpolación introduce error justo en los eclipses, que es donde el gradiente es más fuerte. `make_phase_grid` arma una grilla no uniforme con más densidad en los mínimos:
+
+```python
+phases = mcmc.make_phase_grid(n=300)   # ~300 puntos en [-0.5, 0.5]
+```
+
+Por defecto reparte 40 % de los puntos en el eclipse primario (`|φ| ≤ 0.12`), 15 % en cada flanco del secundario (`|φ| ≥ 0.44`) y el resto, en partes iguales, en las zonas fuera de eclipse. Los argumentos `primary`, `secondary`, `frac_primary` y `frac_secondary` permiten adaptar los cortes a otro sistema. La grilla incluye exactamente −0.5 y 0.5 y es estrictamente creciente.
+
+Cuando la grilla tiene al menos 8 puntos ordenados, el likelihood interpola la curva modelo con una spline cúbica; si no, usa interpolación lineal. Las fases observadas tienen que caer dentro de la grilla: fuera de ese rango la spline extrapola.
+
 ### Reanudar una corrida
 
 `nsteps` son los pasos **nuevos** a agregar; las cadenas se concatenan.
@@ -117,6 +131,24 @@ mcmc.make_mcmc_script(
 nohup python run_mcmc.py > run_mcmc.log 2>&1 &
 ```
 
+### Detener corridas en background
+
+`find_runs` lista las corridas activas, tanto el proceso principal como los workers del pool:
+
+```python
+mcmc.find_runs()                 # run_mcmc*.py del directorio actual
+mcmc.find_runs("run_mcmc.py")    # un script puntual
+```
+
+`kill_runs` mata el grupo de procesos completo, así no quedan workers huérfanos. Manda `SIGTERM` y, si los procesos no terminan en `timeout` segundos, escala a `SIGKILL`:
+
+```python
+mcmc.kill_runs(dry_run=True)   # ver qué procesos mataría
+mcmc.kill_runs()               # detener las corridas del directorio
+```
+
+Nunca toca el proceso actual ni sus ancestros. Si un grupo de procesos comparte procesos ajenos (por ejemplo, una shell), mata solo los PIDs identificados en lugar del grupo.
+
 ## API del módulo `mcmc`
 
 ### Ejecución
@@ -126,6 +158,9 @@ nohup python run_mcmc.py > run_mcmc.log 2>&1 &
 | `run_mcmc(...)` | Ejecuta el muestreo MCMC (soporta `resume`, `save_interval`, paralelización) |
 | `make_mcmc_script(...)` | Genera un script autónomo para lanzar con nohup |
 | `run_script(path)` | Lanza un script generado como proceso desconectado |
+| `find_runs(script, directory)` | Lista las corridas activas (`pid`, `script`, `pgrp`, `session`, worker/script) |
+| `kill_runs(script, directory, sig, timeout, dry_run)` | Detiene las corridas y sus workers; `dry_run=True` solo lista |
+| `make_phase_grid(n, primary, secondary, frac_primary, frac_secondary)` | Grilla de fases no uniforme en `[-0.5, 0.5]`, con más puntos en los eclipses |
 
 ### Análisis
 

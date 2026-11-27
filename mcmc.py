@@ -20,6 +20,7 @@ Sharma (2017)                  Revisión de los métodos MCMC bayesianos en
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -28,6 +29,7 @@ from pathlib import Path
 import emcee
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy.interpolate import CubicSpline
 
 from .binary import Binary
 from .lc import LC
@@ -358,7 +360,13 @@ def _log_likelihood(
     b = Binary(bp)
     model_flux = LC(b, lc_params, phases=phases, w_params=wp, wO_params=wOp)
     model_mag = -2.5 * np.log10(model_flux)
-    model_interp = np.interp(obs_phase, phases, model_mag)
+    # La curva modelo es suave pero con gradientes fuertes en los eclipses.
+    # La interpolación cúbica converge mucho más rápido que la lineal con el
+    # número de fases (ver ``make_phase_grid`` / ``verify_phase_grid.py``).
+    if len(phases) >= 8 and np.all(np.diff(phases) > 0):
+        model_interp = CubicSpline(phases, model_mag)(obs_phase)
+    else:
+        model_interp = np.interp(obs_phase, phases, model_mag)
     sigma_total = np.sqrt(obs_mag_err**2 + jitter**2)
     chi2 = np.sum(((obs_mag - model_interp) / sigma_total) ** 2)
     log_norm = np.sum(np.log(sigma_total))
@@ -573,6 +581,85 @@ def _save_intermediate(
 
 
 # ── Función principal ────────────────────────────────────────────────────────
+
+
+def make_phase_grid(
+    n=300,
+    primary=0.12,
+    secondary=0.44,
+    frac_primary=0.40,
+    frac_secondary=0.15,
+):
+    """
+    Construye una grilla de fases no uniforme para evaluar el modelo.
+
+    La curva de luz tiene dos rasgos angostos (eclipse primario en fase 0 y
+    secundario en fase ±0.5) y zonas fuera de eclipse suaves. Una grilla
+    uniforme desperdicia puntos afuera y no resuelve los eclipses; esto
+    introduce error de interpolación en el likelihood (ver ``verify_phase_grid``).
+
+    La grilla resultante incluye exactamente ``-0.5`` y ``0.5``, y reparte:
+
+    - ``frac_primary`` de los puntos en ``[-primary, primary]`` (eclipse
+      primario, extremos incluidos),
+    - ``frac_secondary`` en cada uno de ``[-0.5, -secondary]`` y
+      ``[secondary, 0.5]`` (eclipse secundario),
+    - el resto, en partes iguales, en las dos zonas fuera de eclipse.
+
+    Parameters
+    ----------
+    n : int
+        Número aproximado de puntos (el total exacto puede variar en ±2 por
+        los redondeos). Para el modelo de WR62a, ~260–520 puntos alcanzan
+        convergencia (``|ΔlogL| < 1`` entre 260 y 520).
+    primary : float
+        Semi-ancho de la región densa del eclipse primario (default: 0.12).
+    secondary : float
+        Fase donde empieza la región densa del eclipse secundario
+        (default: 0.44).
+    frac_primary : float
+        Fracción de puntos para el eclipse primario (default: 0.40).
+    frac_secondary : float
+        Fracción de puntos para cada lado del eclipse secundario
+        (default: 0.15; el secundario total recibe 0.30).
+
+    Returns
+    -------
+    ndarray
+        Fases ordenadas, estrictamente crecientes, en ``[-0.5, 0.5]``.
+    """
+    if n < 20:
+        raise ValueError(f"n debe ser >= 20; se dio {n}")
+    if not (0.0 < primary < secondary < 0.5):
+        raise ValueError(
+            "Se requiere 0 < primary < secondary < 0.5; "
+            f"se dio primary={primary}, secondary={secondary}"
+        )
+    if frac_primary <= 0 or frac_secondary <= 0:
+        raise ValueError("frac_primary y frac_secondary deben ser > 0")
+    if frac_primary + 2.0 * frac_secondary >= 1.0:
+        raise ValueError(
+            "frac_primary + 2*frac_secondary debe ser < 1 "
+            f"(se dio {frac_primary + 2.0 * frac_secondary})"
+        )
+
+    n_prim = max(3, int(round(frac_primary * n)))
+    n_sec = max(2, int(round(frac_secondary * n)))
+    frac_out = 1.0 - frac_primary - 2.0 * frac_secondary
+    n_out = max(2, int(round(0.5 * frac_out * n)))
+
+    # Partición sin duplicados: cada segmento incluye su extremo izquierdo y
+    # excluye el derecho, salvo el primario que incluye ambos.
+    left_sec = np.linspace(-0.5, -secondary, n_sec, endpoint=False)
+    left_out = np.linspace(-secondary, -primary, n_out, endpoint=False)
+    prim = np.linspace(-primary, primary, n_prim)
+    right_out = np.linspace(primary, secondary, n_out + 1)[1:]
+    right_sec = np.linspace(secondary, 0.5, n_sec + 1)[1:]
+
+    grid = np.unique(np.concatenate((left_sec, left_out, prim, right_out, right_sec)))
+    if grid[0] != -0.5 or grid[-1] != 0.5:
+        raise RuntimeError("la grilla no cubre exactamente [-0.5, 0.5]")
+    return grid
 
 
 def run_mcmc(
@@ -1965,6 +2052,323 @@ def run_script(script_path):
         )
     print(f"Lanzado PID {proc.pid}  →  log: {log_path}")
     return proc
+
+
+# ── Control de corridas en segundo plano ────────────────────────────────────
+
+
+def _proc_cmdline(pid):
+    """``/proc/<pid>/cmdline`` como lista de strings (vacía si no se puede leer)."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        return []
+    return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+
+
+def _proc_stat(pid):
+    """``/proc/<pid>/stat`` -> dict con ``state``, ``ppid``, ``pgrp``, ``session``."""
+    try:
+        with open(f"/proc/{pid}/stat", "r") as f:
+            raw = f.read()
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        return None
+    k = raw.rfind(")")
+    if k < 0:
+        return None
+    fields = raw[k + 2:].split()
+    if len(fields) < 4:
+        return None
+    return {
+        "state": fields[0],
+        "ppid": int(fields[1]),
+        "pgrp": int(fields[2]),
+        "session": int(fields[3]),
+    }
+
+
+def _proc_cwd(pid):
+    """Working directory del proceso (o None si no se puede leer)."""
+    try:
+        return Path(os.readlink(f"/proc/{pid}/cwd")).resolve()
+    except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+        return None
+
+
+def _is_alive(pid):
+    st = _proc_stat(pid)
+    return st is not None and st["state"] != "Z"
+
+
+def _ancestors(pid):
+    """PIDs de los ancestros de ``pid`` (incluye el padre, abuelo, ...)."""
+    out = set()
+    seen = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        st = _proc_stat(pid)
+        if st is None:
+            break
+        pid = st["ppid"]
+        out.add(pid)
+    return out
+
+
+def _descendants(pid, all_procs):
+    """PIDs de todos los descendientes de ``pid`` según ``all_procs``."""
+    children = {}
+    for child, st in all_procs.items():
+        children.setdefault(st["ppid"], []).append(child)
+    out, stack = set(), [pid]
+    while stack:
+        for child in children.get(stack.pop(), []):
+            if child not in out:
+                out.add(child)
+                stack.append(child)
+    return out
+
+
+def _is_python(cmdline):
+    if not cmdline:
+        return False
+    exe = Path(cmdline[0]).name.lower()
+    return exe.startswith("python") or exe.startswith("pypy")
+
+
+def _script_paths(cmdline, cwd):
+    """Rutas absolutas de los argumentos ``*.py`` de un proceso."""
+    out = []
+    for arg in cmdline[1:]:
+        if not arg.endswith(".py"):
+            continue
+        p = Path(arg)
+        if not p.is_absolute():
+            if cwd is None:
+                continue
+            p = cwd / p
+        try:
+            out.append(p.resolve())
+        except OSError:
+            continue
+    return out
+
+
+def _collect_runs(script=None, directory=None):
+    """Escanea ``/proc`` y devuelve (corridas, todos_los_procesos)."""
+    if script is not None:
+        p = Path(script)
+        if not p.is_absolute() and directory is not None:
+            p = Path(directory) / p
+        target_script = p.resolve()
+        target_dir = None
+    else:
+        target_script = None
+        target_dir = (
+            Path(directory).resolve() if directory is not None else Path.cwd().resolve()
+        )
+
+    excluded = {os.getpid()} | _ancestors(os.getpid())
+    all_procs, matched = {}, []
+
+    try:
+        pids = [int(n) for n in os.listdir("/proc") if n.isdigit()]
+    except OSError:
+        pids = []
+
+    for pid in pids:
+        st = _proc_stat(pid)
+        if st is None:
+            continue
+        all_procs[pid] = st
+        if pid in excluded or st["state"] == "Z":
+            continue
+        cmd = _proc_cmdline(pid)
+        if not _is_python(cmd):
+            continue
+        cwd = _proc_cwd(pid)
+        paths = []
+        for path in _script_paths(cmd, cwd):
+            if target_script is not None:
+                ok = path == target_script
+            else:
+                ok = (
+                    path.parent == target_dir
+                    and path.name.startswith("run_mcmc")
+                    and path.suffix == ".py"
+                )
+            if ok:
+                paths.append(path)
+        if not paths:
+            continue
+        matched.append({
+            "pid": pid,
+            "script": str(paths[0]),
+            "cmdline": " ".join(cmd),
+            "pgrp": st["pgrp"],
+            "session": st["session"],
+            # El proceso principal es "python script.py"; el forkserver y los
+            # workers usan "python -c ...", y se matan con el grupo.
+            "main": "-c" not in cmd[1:],
+            "ppid": st["ppid"],
+        })
+    matched.sort(key=lambda r: r["pid"])
+    return matched, all_procs
+
+
+def find_runs(script=None, directory=None, quiet=False):
+    """
+    Lista las corridas MCMC activas lanzadas con :func:`run_script`.
+
+    Parameters
+    ----------
+    script : str or Path, optional
+        Script puntual a buscar (p. ej. ``"run_mcmc.py"``). Si es relativo y
+        se da ``directory``, se resuelve contra ese directorio.
+    directory : str or Path, optional
+        Directorio donde buscar scripts ``run_mcmc*.py`` (default: cwd).
+    quiet : bool
+        No imprimir el resumen (default: False).
+
+    Returns
+    -------
+    list of dict
+        Un dict por proceso con ``pid``, ``script``, ``cmdline``, ``pgrp``,
+        ``session``, ``main`` y ``ppid``. Los ``worker`` son procesos del
+        pool; se matan junto con el grupo del ``main``.
+    """
+    runs, _ = _collect_runs(script=script, directory=directory)
+    if not quiet:
+        if not runs:
+            print("No hay corridas MCMC activas.")
+        else:
+            print(f"Corridas MCMC activas: {len(runs)} proceso(s)")
+            for r in runs:
+                kind = "script" if r["main"] else "worker"
+                print(f"  PID {r['pid']:7d}  {kind:6s}  {r['script']}")
+    return runs
+
+
+def kill_runs(
+    script=None,
+    directory=None,
+    sig=signal.SIGTERM,
+    timeout=10.0,
+    dry_run=False,
+    quiet=False,
+):
+    """
+    Mata corridas MCMC lanzadas con :func:`run_script`.
+
+    Busca los procesos por su línea de comandos y mata el grupo de procesos
+    completo (script + forkserver + workers), que es lo que evita dejar
+    workers huérfanos. Nunca toca el proceso actual ni sus ancestros.
+
+    Parameters
+    ----------
+    script : str or Path, optional
+        Script puntual a matar. Si es ``None``, se matan los ``run_mcmc*.py``
+        del directorio.
+    directory : str or Path, optional
+        Directorio a revisar (default: cwd).
+    sig : signal.Signals
+        Señal inicial (default: ``SIGTERM``). Si no terminan en ``timeout``
+        segundos, se escala a ``SIGKILL``.
+    timeout : float
+        Segundos de espera antes de escalar a ``SIGKILL`` (default: 10).
+    dry_run : bool
+        Solo listar lo que se mataría, sin enviar señales.
+    quiet : bool
+        No imprimir el resumen.
+
+    Returns
+    -------
+    list of int
+        PIDs de los procesos a los que se les envió la señal (o que se
+        habrían matado con ``dry_run``).
+    """
+    runs, all_procs = _collect_runs(script=script, directory=directory)
+    if not runs:
+        if not quiet:
+            print("No hay corridas MCMC para matar.")
+        return []
+
+    matched_pids = {r["pid"] for r in runs}
+    groups = {}
+    for r in runs:
+        groups.setdefault(r["pgrp"], []).append(r)
+
+    own_pgrp = os.getpgrp()
+    group_targets, pid_targets = set(), set()
+
+    for pgid, members in groups.items():
+        # Nunca matar nuestro propio grupo (shell / kernel de Jupyter).
+        if pgid <= 1 or pgid == own_pgrp:
+            pid_targets.update(r["pid"] for r in members)
+            continue
+        live_members = {
+            pid for pid, st in all_procs.items()
+            if st["pgrp"] == pgid and st["state"] != "Z"
+        }
+        if live_members and live_members <= matched_pids:
+            group_targets.add(pgid)
+        else:
+            # Grupo compartido con procesos ajenos: matar solo lo identificado.
+            for r in members:
+                pid_targets.add(r["pid"])
+                if r["main"]:
+                    pid_targets.update(_descendants(r["pid"], all_procs) & matched_pids)
+
+    pids = sorted(matched_pids | pid_targets)
+
+    if dry_run:
+        if not quiet:
+            print(f"[dry-run] mataría {len(pids)} proceso(s): {pids}")
+        return pids
+
+    for pgid in sorted(group_targets):
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError as exc:
+            if not quiet:
+                print(f"  sin permiso para el grupo {pgid}: {exc}")
+    for pid in sorted(pid_targets):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError as exc:
+            if not quiet:
+                print(f"  sin permiso para PID {pid}: {exc}")
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not any(_is_alive(p) for p in pids):
+            break
+        time.sleep(0.1)
+
+    alive = [p for p in pids if _is_alive(p)]
+    if alive and sig != signal.SIGKILL:
+        for pgid in sorted(group_targets):
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        for pid in alive:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.2)
+        alive = [p for p in pids if _is_alive(p)]
+
+    if not quiet:
+        print(f"Maté {len(pids)} proceso(s): {pids}")
+        if alive:
+            print(f"  ATENCIÓN: siguen vivos {alive}")
+    return pids
 
 
 def make_mcmc_script(

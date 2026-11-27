@@ -49,6 +49,13 @@ mp = 1.67262192369E-27       # kg
 Rsun = 6.96E8                # m
 Msun = 1.988409870698051E+30 # kg
 
+# Nodos y pesos de Gauss-Legendre para la cuadratura de la profundidad óptica
+# del viento. Son los mismos 40 nodos que usa scipy.integrate.fixed_quad(n=40);
+# se precalculan para aplicarlos de forma vectorizada sobre todos los elementos
+# de superficie (ver ``_gl_segment``).
+_TAU_GL_N = 40
+_TAU_GL_X, _TAU_GL_W = np.polynomial.legendre.leggauss(_TAU_GL_N)
+
 # KEPLER
 
 def f_E(E, e, M):
@@ -485,6 +492,91 @@ def _alfa_s(s, p, rWR, vinf, Mpunto, beta, ze=0.5):
     return np.where(r < rWR, 0.0, A / (r**2 * v))
  
  
+def _alfa_s_vec(s, p, rWR, A, vinf, beta):
+    """Versión vectorizada de ``_alfa_s`` con la constante ``A`` precalculada.
+
+    ``s``, ``p`` y ``rWR`` pueden ser arrays de cualquier forma (broadcast).
+    Se usa en ``_gl_segment`` para integrar todos los elementos de superficie
+    de una fase en una sola operación.
+    """
+    r = sqrt(p * p + s * s)
+    # ``max(r, rWR)`` evita dividir por cero y reproduce V_beta: para r <= rWR
+    # el perfil vale V0 = 10 km/s; para r > rWR es la ley beta habitual.
+    rs = np.maximum(r, rWR)
+    v = np.where(
+        r <= rWR,
+        10.0,
+        10.0 + (vinf - 10.0) * (1.0 - rWR / rs) ** beta,
+    ) * 1000.0
+    denom = r * r * v
+    return np.where(r < rWR, 0.0, A / np.where(denom > 0.0, denom, 1.0))
+
+
+def _gl_segment(a, b, p, rWR, A, vinf, beta):
+    """Integra ``_alfa_s`` en ``[a, b]`` para todos los elementos a la vez.
+
+    Usa los mismos ``_TAU_GL_N`` nodos de Gauss-Legendre que
+    ``fixed_quad(..., n=40)``, mapeados a cada intervalo. Un intervalo de
+    ancho nulo (``a == b``) aporta cero.
+
+    Parameters
+    ----------
+    a, b, p : ndarray, shape (N,)
+        Límites de integración y parámetro de impacto por elemento.
+    rWR, A, vinf, beta : float
+        Parámetros del viento.
+
+    Returns
+    -------
+    ndarray, shape (N,)
+    """
+    half = 0.5 * (b - a)
+    s = half[:, None] * _TAU_GL_X[None, :] + 0.5 * (a + b)[:, None]
+    f = _alfa_s_vec(s, p[:, None], rWR, A, vinf, beta)
+    return half * (f @ _TAU_GL_W)
+
+
+def _tau_batch(ptA, rS, vinf, Mpunto, beta, ze=0.5, sec=False):
+    """``_tau_scalar`` vectorizado sobre ``N`` elementos (``ptA`` de forma (3,N)).
+
+    Reproduce exactamente el mismo esquema que la versión escalar (tres tramos
+    de Gauss-Legendre de 40 nodos), pero sin el bucle de Python ni las
+    llamadas a ``scipy.integrate.fixed_quad``.
+    """
+    x, y, z = ptA[0], ptA[1], ptA[2]
+    p = sqrt(x * x + y * y)                 # parámetro de impacto
+    r0 = sqrt(p * p + z * z)                # distancia radial del elemento
+
+    r_start = np.maximum(r0, rS)
+    s_start = sqrt(np.maximum(r_start * r_start - p * p, 0.0))
+    s_near = sqrt(np.maximum((10.0 * rS) ** 2 - p * p, 0.0))
+    s_max = sqrt(np.maximum((1000.0 * rS) ** 2 - p * p, 0.0))
+
+    A = ze * sigmaT * (Mpunto * Msun / 31557600.0) / (4.0 * pi * mp)
+
+    # Tramo delantero: [s_start, s_near] + [s_near, s_max] si s_start < s_near;
+    # si no, un único tramo [s_start, s_max].
+    near = s_start < s_near
+    a1 = s_start
+    b1 = np.where(near, s_near, s_max)
+    a2 = np.where(near, s_near, 0.0)
+    b2 = np.where(near, s_max, 0.0)
+    t = _gl_segment(a1, b1, p, rS, A, vinf, beta)
+    t += _gl_segment(a2, b2, p, rS, A, vinf, beta)
+
+    # Tramo trasero (solo si el elemento está detrás de la estrella de viento).
+    if not sec:
+        p_eff = np.maximum(p, rS)
+        s_peff = sqrt(np.maximum(p_eff * p_eff - p * p, 0.0))
+        s0 = np.abs(z)
+        rear = (z < 0.0) & (s_peff < s0)
+        a3 = np.where(rear, s_peff, 0.0)
+        b3 = np.where(rear, s0, 0.0)
+        t += 2.0 * _gl_segment(a3, b3, p, rS, A, vinf, beta)
+
+    return t
+
+
 # Calculo de profundidad optica
 def _tau_scalar(ptA, rS, vinf, Mpunto, beta, ze=0.5, sec=False):
     """
@@ -579,10 +671,9 @@ def tau(ptA, rS, vinf, Mpunto, beta, ze=0.5, sec=False):
     """
     ptA = np.asarray(ptA)
     if ptA.ndim == 2:
-        return np.array([
-            _tau_scalar(ptA[:, i], rS, vinf, Mpunto, beta, ze, sec)
-            for i in range(ptA.shape[1])
-        ])
+        if ptA.shape[1] == 0:
+            return np.empty(0, dtype=float)
+        return _tau_batch(ptA, rS, vinf, Mpunto, beta, ze, sec)
     return _tau_scalar(ptA, rS, vinf, Mpunto, beta, ze, sec)
 
 
