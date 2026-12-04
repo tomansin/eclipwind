@@ -7,3 +7,4 @@ __pycache__/
 fit.py
 grid.py
 biblio/
+*.html

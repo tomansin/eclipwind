@@ -52,7 +52,8 @@ def LC(binary, lc_params,
         - ``beta1``, ``beta2`` : exponentes de oscurecimiento gravitacional
         - ``c1``, ``d1``    : coeficientes de oscurecimiento al limbo (primaria)
         - ``c2``, ``d2``    : coeficientes de oscurecimiento al limbo (secundaria)
-        - ``l3``            : fracción de luz de tercera componente
+        - ``l3``            : fracción de luz de tercera componente respecto del
+          flujo total (equivale a ``l3_frac`` de PHOEBE; 0 ≤ l3 < 1)
 
     phases : array_like, optional
         Fases orbitales a calcular (default: 65 puntos en [-0.5, 0.5]).
@@ -150,11 +151,10 @@ def LC(binary, lc_params,
 
         fluxes.append(dI1.sum() + dI2.sum())
 
-    # Normalización: flujo relativo + tercera luz
+    # Normalización: flujo relativo + tercera luz (l3 = l3_frac de PHOEBE)
     fluxes = np.array(fluxes)
     fluxes /= f25
-    fluxes += l3
-    fluxes /= 1 + l3
+    fluxes = (1.0 - l3) * fluxes + l3
 
     return fluxes
 

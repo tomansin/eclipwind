@@ -11,7 +11,7 @@ Basado en Antokhina (1988, 1996, 2013).
   - Oscurecimiento al limbo (ley raíz cuadrada de van Hamme)
   - Reflexión
   - Oscurecimiento gravitacional
-  - Luz de tercera componente (l3)
+  - Luz de tercera componente (l3, fracción del flujo total)
 - Soporte para vientos estelares:
   - Viento WR (secundaria) con perfil β
   - Viento O (primaria)
